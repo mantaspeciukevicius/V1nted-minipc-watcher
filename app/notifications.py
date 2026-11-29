@@ -32,6 +32,29 @@ def age_text(seconds):
     if seconds<86400: return f'{seconds/3600:.1f} hours old'
     return f'{seconds/86400:.1f} days old'
 
+VINTED_DISPLAY_SOURCES = {'authorized_browser_card', 'authorized_browser_detail'}
+SKELBIU_ASKING_SOURCES = {'skelbiu_card', 'skelbiu_detail'}
+
+
+def price_basis(record):
+    if record.get('price_basis'):
+        return record['price_basis']
+    return 'MARKET_DISPLAY' if record.get('source') in VINTED_DISPLAY_SOURCES else 'SELLER_SUPPLIED'
+
+
+def comparable_prices(current, previous):
+    """Compare matching asking-price evidence within the same marketplace."""
+    if not previous or current.get('price') is None or previous.get('price') is None:
+        return False
+    basis = price_basis(current)
+    if current.get('currency') != previous.get('currency') or basis != price_basis(previous):
+        return False
+    sources = {current.get('source'), previous.get('source')}
+    if basis == 'MARKET_DISPLAY' and sources <= VINTED_DISPLAY_SOURCES:
+        return current.get('country') == previous.get('country')
+    return len(sources) == 1 or (basis == 'SELLER_SUPPLIED' and sources <= SKELBIU_ASKING_SOURCES)
+
+
 def format_alert(r,event,previous=None,at=None):
     at=at or datetime.now(timezone.utc)
     policy=assessment(r.get('cpu'),r.get('asking_eur'),r.get('classification','NEEDS_MANUAL_REVIEW'))
@@ -52,7 +75,7 @@ def format_alert(r,event,previous=None,at=None):
     for key,label in [('original_asking_price','First observed'),('lowest_asking_price','Lowest observed')]:
         if r.get(key) is not None: history.append(label+' '+money(r[key],r.get('currency','EUR')))
     if history: lines.append('Price history: '+'; '.join(history))
-    if previous and previous.get('price') is not None and r.get('price') is not None and previous.get('currency')==r.get('currency'):
+    if comparable_prices(r, previous):
         before=Decimal(str(previous['price']));after=Decimal(str(r['price']))
         if before>after:
             pct=(before-after)/before*100 if before else Decimal(0)

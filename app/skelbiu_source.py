@@ -55,14 +55,14 @@ def collect(root,normalize,c,config_dir=Path('/config')):
     from detail_policy import previous, plan, mark_attempt
     tracked=previous(c,'skelbiu')
     records={}; statuses=[]; detail_count=0; visited=set(); active_search_term=None; query_tick=started
-    from recovery import fetch,settings as recovery_settings,remaining_ms,RunBudgetExceeded
+    from recovery import BLOCKED, fetch, settings as recovery_settings, remaining_ms, RunBudgetExceeded, transient
     recovery_cfg=recovery_settings(config_dir);deadline=started+budget;retry_events=[];successful_details=[];active_url=None
     def restart_browser():
         nonlocal browser,page
         try: browser.close()
         except Exception: pass
         browser=p.chromium.launch(headless=False,executable_path=__import__('os').getenv('BROWSER_EXECUTABLE'));page=browser.new_page()
-    def navigate(_page,url):
+    def navigate(_page,url,evidence_name=None):
         nonlocal active_url
         active_url=url
         def operation():
@@ -79,16 +79,19 @@ def collect(root,normalize,c,config_dir=Path('/config')):
             return {'problem':problem,'text':text}
         result=fetch(operation,deadline,recovery_cfg,restart_browser,retry_events)
         text=result['text'];problem=result['problem']
-        (evidence/(str(len(visited))+'.txt')).write_text(text);visited.add(url)
+        (evidence/((evidence_name or str(len(visited)))+'.txt')).write_text(text)
+        visited.add(url)
         if problem:
-            if problem in {'ACCESS_BLOCKED','RATE_LIMIT','LOGIN_REQUIRED'}:gate.write_text(json.dumps(dict(url=url,state=problem,evidence=str(evidence))))
+            if problem in BLOCKED:gate.write_text(json.dumps(dict(url=url,state=problem,evidence=str(evidence))))
             statuses.append(dict(source='skelbiu',state=problem,query=url,error='HTTP/access failure after permitted recovery'));return None
         return text
     def read(_page,url):
         nonlocal detail_count
         detail_count+=1
-        text=navigate(page,url)
-        if text is None: return False
+        evidence_name = 'item-' + listing_id(url).split(':')[1]
+        text = navigate(page, url, evidence_name)
+        if text is None:
+            return statuses[-1]['state'] not in BLOCKED
         title=page.locator('h1'); desc=page.locator('.item-description .description'); price=page.locator('.item-title-container .price'); loc=page.locator('.item-title-container .cities-name'); head=page.locator('.item-title-container')
         if not title.count() or not desc.count():
             statuses.append(dict(source='skelbiu',state='PARSING_FAILURE',query=url,error='Listing title/description missing')); return True
@@ -104,7 +107,10 @@ def collect(root,normalize,c,config_dir=Path('/config')):
                 url='https://www.skelbiu.lt/paieska/'+quote(term.strip().replace(' ','-'))+'/'
                 text=navigate(page,url)
                 if text is None:
-                    statuses[-1].update(marketplace='skelbiu',search_term=term,duration_seconds=round(time.monotonic()-query_tick,3));break
+                    statuses[-1].update(marketplace='skelbiu',search_term=term,duration_seconds=round(time.monotonic()-query_tick,3))
+                    if statuses[-1]['state'] in BLOCKED:
+                        return list(records.values()), statuses
+                    break
                 from skelbiu_html import search_cards
                 cards=search_cards(page.content())
                 from enhancements import page_link
@@ -115,7 +121,9 @@ def collect(root,normalize,c,config_dir=Path('/config')):
                         time.sleep(pause)
                         extra_text=navigate(page,extra)
                         if extra_text is None:
-                            if statuses[-1]['state'] in {'ACCESS_BLOCKED','RATE_LIMIT','LOGIN_REQUIRED'}:break
+                            if statuses[-1]['state'] in BLOCKED:
+                                statuses[-1].update(marketplace='skelbiu', search_term=term, duration_seconds=round(time.monotonic()-query_tick,3))
+                                return list(records.values()), statuses
                         else:cards+=search_cards(page.content());pages_checked=2
                 (evidence/(term+'.json')).write_text(json.dumps(cards,ensure_ascii=False))
                 if not cards:
@@ -137,12 +145,21 @@ def collect(root,normalize,c,config_dir=Path('/config')):
                 if time.monotonic()-started>budget:
                     statuses.append(dict(source='skelbiu',state='PARTIAL_CHECK',error='Detail time budget exhausted'));break
                 mark_attempt(c,record)
-                if not read(page,record['url']): return list(records.values()),statuses
+                try:
+                    if not read(page, record['url']):
+                        return list(records.values()), statuses
+                except Exception as exc:
+                    if not transient(exc):
+                        raise
+                    statuses.append(dict(source='skelbiu', state='SEARCH_PROVIDER_FAILURE', query=record['url'], error=type(exc).__name__))
+                    diagnostic = evidence/('item-'+record['id'].split(':')[1]+'.txt')
+                    if not diagnostic.exists():
+                        diagnostic.write_text(type(exc).__name__)
             if statuses: statuses[-1].update(detail_plan=metrics,details_attempted=detail_count)
         except Exception as e:
             statuses.append(dict(source='skelbiu',state='PARTIAL_CHECK' if isinstance(e,RunBudgetExceeded) else 'SEARCH_PROVIDER_FAILURE',query=active_url,error=type(e).__name__,details=detail_count))
             if active_search_term: statuses[-1].update(marketplace='skelbiu',search_term=active_search_term,duration_seconds=round(time.monotonic()-query_tick,3))
         finally:
-            if statuses: statuses[-1].update(details_attempted=detail_count,detail_success_ids=successful_details,navigation_retry_events=retry_events)
+            if statuses: statuses[-1].update(details_attempted=detail_count,detail_success_ids=successful_details,navigation_retry_events=retry_events,evidence=str(evidence))
             browser.close()
     return list(records.values()),statuses

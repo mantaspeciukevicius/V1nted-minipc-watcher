@@ -25,7 +25,7 @@ class Improvements(unittest.TestCase):
         text=format_alert(dict(self.r,specs_observed_at=(self.at-timedelta(days=3)).isoformat()),'PRICE_DROP',at=self.at)
         self.assertIn('3.0 days old',text);self.assertIn('fresh detail specifications',text);self.assertNotIn('Detail-supported',text)
     def test_price_drop_and_fx(self):
-        text=format_alert(dict(self.r,price_basis='MARKET_DISPLAY'),'DISPLAY_PRICE_DECREASE_UNVERIFIED',dict(self.r,price=130),at=self.at)
+        text=format_alert(dict(self.r,price_basis='MARKET_DISPLAY'),'DISPLAY_PRICE_DECREASE_UNVERIFIED',dict(self.r,price=130,price_basis='MARKET_DISPLAY'),at=self.at)
         self.assertIn('€20.00 (15.4%)',text);self.assertIn('NOT established',text);self.assertIn('FX',text)
     def test_no_detail_invents_no_age(self):
         text=format_alert(dict(self.r,details_confirmed=False,specs_observed_at=None),'NEW_UNVERIFIED_CANDIDATE',at=self.at)

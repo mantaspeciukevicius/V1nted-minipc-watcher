@@ -11,7 +11,7 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import unquote, urlencode, urlsplit
 
 MARKETS=('lt','pl','fi','ee','de','fr','nl','lv','it','es','cz')
 BLOCK_TEXT=re.compile(r'verify (?:that )?you are human|checking your browser|access denied|unusual (?:traffic|activity)|captcha|patvirtinkite.{0,30}(?:žmogus|robot)|too many requests|request (?:was )?blocked|you have been blocked',re.I)
@@ -62,8 +62,19 @@ def candidate_hint(title):
     if cpu and re.search(r'\b(mini|nuc|tiny|micro)\b',t): return True
     if re.search(r'\b(beelink|gmktec|acemagic|minisforum|trigkey|nipogi|firebat|bmax|morefine|topton|kingnovy|larkbox|nucbox)\b',t): return True
     if re.search(r'(?:samsung\s+n150|lenovo\s+3000)',t): return False
-    if re.search(r'\bmini[ -]?(pc|computer|komputer|rechner|ordinateur)\b',t): return True
+    if re.search(r'\bmini[ -]?(pc|computer|komputer|kompiuter(?:is|iai|io|į)|rechner|ordinateur)\b',t): return True
     return bool(re.search(r'\bn[ -]?(100|97|150)\b',t) and re.search(r'\b(pc|computer|komputer|rechner|ordinateur|ram|intel|(?:12|16|20|24|32|48|64|96|128)\s*gb)\b',t))
+
+def candidate_card_title(card):
+    """Use a missing title's public URL slug only to decide whether to inspect."""
+    title = re.split(r', (?:Brand|Prekių ženklas|Prekės ženklas|Marke|Marque|Marka|Merk|Marca):', card['title'])[0].strip()
+    if title:
+        return (title, False) if candidate_hint(title) else None
+    item = re.fullmatch(r'/items/(\d+)-([^/]+)/?', urlsplit(card['url']).path)
+    if item and candidate_hint(unquote(item[2]).replace('-', ' ')):
+        return (f'Vinted listing {item[1]}', True)
+    return None
+
 
 def listing_section(text,title):
     start=text.find(title)
@@ -133,7 +144,7 @@ def collect(root,normalize,c,config_dir=Path('/config')):
             if name.startswith('item-') and page.locator('h1').count(): page.locator('h1').first.scroll_into_view_if_needed(timeout=remaining_ms(deadline,3000))
             page.screenshot(path=str(evidence/(name+'.png')),full_page=False,timeout=remaining_ms(deadline,10000))
         except Exception: pass
-    from recovery import fetch,settings as recovery_settings,remaining_ms,RunBudgetExceeded
+    from recovery import BLOCKED, fetch, settings as recovery_settings, remaining_ms, RunBudgetExceeded, transient
     recovery_cfg=recovery_settings(config_dir);deadline=started+cfg['run_timeout_seconds'];retry_events=[];successful_details=[];active_url=None;last_missing=False
     def restart_browser():
         nonlocal browser,page
@@ -163,7 +174,7 @@ def collect(root,normalize,c,config_dir=Path('/config')):
         text=result['text'];problem=result['problem'];last_missing=result.get('listing_missing',False)
         save(page,name,text)
         if problem:
-            if problem in {'ACCESS_BLOCKED','RATE_LIMIT','LOGIN_REQUIRED'}:
+            if problem in BLOCKED:
                 gate.write_text(json.dumps({'at':stamp,'url':url,'state':problem,'evidence':str(evidence)}))
             statuses.append({'source':'authorized_browser','query':url,'state':problem,'error':'HTTP/access failure after permitted recovery; no bypass attempted'})
             return None
@@ -224,7 +235,7 @@ def collect(root,normalize,c,config_dir=Path('/config')):
                             time.sleep(cfg['pause_seconds'])
                             extra_text=navigate(page,extra,market+'-'+re.sub(r'\W','_',query)+'-page2')
                             if extra_text is None:
-                                if statuses[-1]['state'] in {'ACCESS_BLOCKED','RATE_LIMIT','LOGIN_REQUIRED'}:return list(records.values()),statuses
+                                if statuses[-1]['state'] in BLOCKED:return list(records.values()),statuses
                             else:
                                 first_cards=cards
                                 cards=page.locator('a[href*="/items/"][data-testid$="--overlay-link"]').evaluate_all("""els=>els.map(e=>{const card=e.closest('[data-testid^="product-item-id-"][class*="new-item-box__container"]'); return {url:e.href,title:e.getAttribute('title')||e.getAttribute('aria-label')||e.innerText,price:card?.querySelector('[data-testid$="--price-text"]')?.innerText||'',card:card?.innerText||''};})""")
@@ -236,18 +247,29 @@ def collect(root,normalize,c,config_dir=Path('/config')):
                         if u.hostname not in ('www.vinted.'+market,'vinted.'+market) or not re.match(r'/items/\d+',u.path): continue
                         ident=re.match(r'/items/(\d+)',u.path)[1]
                         query_raw_ids.add(ident)
-                        if ident in seen:
-                            duplicate_count+=1
-                            if 'vinted:'+ident in records: query_ids.add('vinted:'+ident)
-                            continue
+                        duplicate_count += ident in seen
                         seen.add(ident)
-                        price,currency=price_from_text(card['price'])
-                        title=re.split(r', (?:Brand|Prekių ženklas|Prekės ženklas|Marke|Marque|Marka|Merk|Marca):',card['title'])[0]
-                        if not candidate_hint(title): continue
-                        raw={'url':card['url'],'title':title,'country':market.upper(),'price':price,'currency':currency or 'EUR','description':'','evidence_source':url+' (public rendered search card)'}
+                        listing_key = 'vinted:' + ident
+                        old_card = raws.get(listing_key)
+                        if old_card:
+                            query_ids.add(listing_key)
+                            if not old_card['slug_hint']:
+                                continue
+                        candidate = candidate_card_title(card)
+                        if candidate is None:
+                            continue
+                        title, slug_hint = candidate
+                        if old_card and slug_hint:
+                            continue
+                        price, currency = price_from_text(card['price'])
+                        raw={'url':card['url'],'title':title,'country':market.upper(),'price':price,'currency':currency or 'EUR','description':'','evidence_source':url+' (public rendered search card)', 'slug_hint':slug_hint}
                         try: record=normalize(c,raw,'authorized_browser_card')
                         except ValueError: continue
-                        records[record['id']]=record; raws[record['id']]=raw; valid.append((raw,record));query_ids.add(record['id'])
+                        records[record['id']] = record
+                        raws[record['id']] = raw
+                        if not old_card:
+                            valid.append((raw,record))
+                        query_ids.add(record['id'])
                     status='AUTHORIZED_BROWSER_CHECK' if cards else 'NO_USABLE_RESULTS' if empty_search(text) else 'PARSING_FAILURE'
                     statuses.append({'source':'authorized_browser','query':url,'state':status,'count':len(valid),'marketplace':'vinted','search_term':query,'raw_count':len(query_raw_ids),'duplicate_count':duplicate_count,'listing_ids':sorted(query_ids),'duration_seconds':round(time.monotonic()-query_tick,3),'pages':pages_checked,'coverage':f'Up to {pages_checked} newest-first result pages; checkout delivery unverified','evidence':str(evidence)})
                     time.sleep(cfg['pause_seconds'])
@@ -259,21 +281,31 @@ def collect(root,normalize,c,config_dir=Path('/config')):
                 if time.monotonic()-started>cfg['run_timeout_seconds']:
                     statuses.append({'source':'authorized_browser','state':'PARTIAL_CHECK','error':'Detail time budget exhausted'});break
                 mark_attempt(c,record);time.sleep(cfg['pause_seconds']);detail_count+=1
-                text=navigate(page,record['url'],'item-'+record['id'].split(':')[1])
-                if text is None:
-                    if statuses[-1]['state'] in {'ACCESS_BLOCKED','RATE_LIMIT','LOGIN_REQUIRED'}: return list(records.values()),statuses
-                    continue
-                if last_missing:
-                    records[record['id']]=removed_record(record,text)
-                    successful_details.append(record['id'])
-                    continue
-                raw=raws.get(record['id'],{'url':record['url'],'title':record['title'],'country':record['country'],'currency':record['currency'],'price':None})
-                records[record['id']]=read_detail(page,raw,record,text)
+                evidence_name = 'item-' + record['id'].split(':')[1]
+                try:
+                    text = navigate(page, record['url'], evidence_name)
+                    if text is None:
+                        if statuses[-1]['state'] in BLOCKED:
+                            return list(records.values()), statuses
+                        continue
+                    if last_missing:
+                        records[record['id']] = removed_record(record, text)
+                        successful_details.append(record['id'])
+                        continue
+                    raw = raws.get(record['id'], {'url':record['url'],'title':record['title'],'country':record['country'],'currency':record['currency'],'price':None})
+                    records[record['id']] = read_detail(page, raw, record, text)
+                except Exception as exc:
+                    if not transient(exc):
+                        raise
+                    statuses.append(dict(source='authorized_browser', state='SEARCH_PROVIDER_FAILURE', query=record['url'], error=type(exc).__name__))
+                    diagnostic = evidence/(evidence_name+'.txt')
+                    if not diagnostic.exists():
+                        diagnostic.write_text(type(exc).__name__)
             if statuses: statuses[-1].update(detail_plan=metrics,details_attempted=detail_count)
         except Exception as e:
             statuses.append({'source':'authorized_browser','state':'PARTIAL_CHECK' if isinstance(e,RunBudgetExceeded) else 'SEARCH_PROVIDER_FAILURE','query':active_url,'error':type(e).__name__+': '+str(e)[:160]})
             if active_search_term: statuses[-1].update(marketplace='vinted',search_term=active_search_term,duration_seconds=round(time.monotonic()-query_tick,3))
         finally:
-            if statuses: statuses[-1].update(details_attempted=detail_count,detail_success_ids=successful_details,navigation_retry_events=retry_events)
+            if statuses: statuses[-1].update(details_attempted=detail_count,detail_success_ids=successful_details,navigation_retry_events=retry_events,evidence=str(evidence))
             browser.close()
     return list(records.values()),statuses

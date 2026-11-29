@@ -61,6 +61,17 @@ class DecisionTests(unittest.TestCase):
         fail=self.runrow([self.status(state='SEARCH_PROVIDER_FAILURE',error='TimeoutError')]);ok=self.runrow([self.status()],self.at+timedelta(minutes=30));self.assertIn('recovered in a later check',failure_lines([fail,ok])[0])
     def test_other_query_does_not_prove_recovery(self):
         fail=self.runrow([self.status(state='ACCESS_BLOCKED')]);ok=self.runrow([self.status('other')],self.at+timedelta(minutes=30));self.assertIn('not yet confirmed recovered',failure_lines([fail,ok])[0])
+    def test_detail_failure_requires_the_same_listing_to_recover(self):
+        detail_failure = self.status(
+            None, state='SEARCH_PROVIDER_FAILURE', query='https://www.skelbiu.lt/skelbimai/mini-pc-1234.html',
+        )
+        failing_run = self.runrow([detail_failure])
+        other = self.runrow([self.status(detail_success_ids=['skelbiu:8765'])], self.at + timedelta(minutes=30))
+        matching = self.runrow([self.status(detail_success_ids=['skelbiu:1234'])], self.at + timedelta(minutes=60))
+        self.assertIn('detail 1234', failure_lines([failing_run, other])[0])
+        self.assertIn('not yet confirmed recovered', failure_lines([failing_run, other])[0])
+        self.assertIn('recovered in a later check', failure_lines([failing_run, other, matching])[0])
+
     def test_global_pipeline_failure_visible(self):self.assertIn('source_pipeline',failure_lines([self.runrow([dict(source='source_pipeline',state='SEARCH_PROVIDER_FAILURE')])])[0])
     def test_daily_no_duplicated_technical_footer(self):
         with contextlib.redirect_stdout(io.StringIO()):m.daily_summary(self.c,self.at.astimezone(m.zone()))

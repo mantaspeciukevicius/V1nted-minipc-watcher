@@ -2,20 +2,14 @@
 
 No browser activity, notification sending or historic evidence mutation occurs here.
 """
-import collections,json,re
+import collections,json
 from datetime import datetime,timezone,timedelta
 from cpu_policy import assessment,policies,minimum_ram,cpu_models
 from search_quality import useful
+from recovery import FAILURES, SUCCESS, check_scopes, marketplace as market_of, scope
 
-FAILURES={'ACCESS_BLOCKED','PARSING_FAILURE','PARTIAL_CHECK','SEARCH_PROVIDER_FAILURE','RATE_LIMIT','SOURCE_UNAVAILABLE','LOGIN_REQUIRED','UNAVAILABLE'}
-SUCCESS={'AUTHORIZED_BROWSER_CHECK','NO_USABLE_RESULTS'}
 DEAD={'SOLD','RESERVED','PURCHASE_IN_PROGRESS','REMOVED'}
 REASONS={'CPU_CONFLICT':'conflicting CPUs','CPU_UNKNOWN':'CPU unidentified','CPU_UNSUPPORTED':'CPU awaiting approval','RAM_UNKNOWN':'installed RAM unclear','RAM_LOW':'RAM below minimum','INCOMPLETE':'incomplete/defective system','MULTIPLE_CONFIGURATIONS':'configuration price unclear','STALE':'stale/missing detail evidence','OTHER_REVIEW':'form factor/configuration review','QUALIFIED':'hardware requirements met'}
-
-def market_of(s):
-    if s.get('marketplace') in {'vinted','skelbiu'}: return s['marketplace']
-    source=s.get('source','')
-    return 'vinted' if source.startswith('authorized_browser') else 'skelbiu' if source=='skelbiu' else None
 
 def fresh(r,at):
     if not r.get('details_confirmed'):return False
@@ -62,21 +56,30 @@ def availability_counts(c,start,end):
     return dict(counts),dict(destinations)
 
 def failure_lines(runs):
-    events=[];issues=collections.defaultdict(list)
-    for run in runs:
-        for s in json.loads(run['sources'] or '[]'):
-            market=market_of(s)
-            if not market and s['state'] in FAILURES: market=s.get('source','pipeline')
-            if not market:continue
-            events.append((run['completed'],s,market))
-    for index,(stamp,s,market) in enumerate(events):
-        if s['state'] not in FAILURES:continue
-        term=s.get('search_term');recovered=any(m==market and newer>stamp and x['state'] in SUCCESS and (not term or x.get('search_term')==term) for newer,x,m in events[index+1:])
-        # Only a compact diagnostic class is sent; raw errors can contain URLs/data.
-        error=s.get('error','');kind='navigation timeout' if 'timeout' in error.lower() else s['state'].lower().replace('_',' ')
-        safe_term=re.sub(r'[^\w -]','',str(term or 'source'))[:32]
-        issues[(market,safe_term,kind)].append(recovered)
-    return [f'{m} / {term}: {kind} ({len(states)}); '+('recovered in a later check' if all(states) else 'not yet confirmed recovered' if not any(states) else 'some recovered; latest recovery unconfirmed') for (m,term,kind),states in sorted(issues.items())]
+    issues = collections.defaultdict(list)
+    later_successes = collections.defaultdict(set)
+    for run in reversed(runs):
+        by_market = collections.defaultdict(list)
+        for status in json.loads(run['sources'] or '[]'):
+            market = market_of(status) or status.get('source', 'pipeline')
+            by_market[market].append(status)
+        for market, statuses in by_market.items():
+            _, succeeded = check_scopes(statuses)
+            for status in statuses:
+                if status['state'] not in FAILURES:
+                    continue
+                name = scope(status)
+                error = status.get('error') or ''
+                kind = 'navigation timeout' if 'timeout' in error.lower() else status['state'].lower().replace('_', ' ')
+                label = name.removeprefix('search:').replace('detail:', 'detail ')
+                issues[(market, label, kind)].append(name in later_successes[market])
+            later_successes[market].update(succeeded)
+    return [f'{m} / {label}: {kind} ({len(states)}); ' + (
+        'recovered in a later check' if all(states) else
+        'not yet confirmed recovered' if not any(states) else
+        'some recovered; latest recovery unconfirmed'
+    ) for (m, label, kind), states in sorted(issues.items())]
+
 
 def build(c,slot,start,end,runs,matches,alerts,confirmed):
     at=end;lines=[f'DAILY MINI PC REPORT — {slot.isoformat()}',f'Window: {start.astimezone(slot.tzinfo).isoformat()} → {slot.isoformat()}',f'Installed RAM minimum: {minimum_ram()} GB; CPU price ceilings unchanged.']

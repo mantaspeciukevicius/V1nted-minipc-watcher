@@ -103,6 +103,55 @@ class MonitorTests(unittest.TestCase):
         with patch.dict(os.environ,{'BRAVE_API_KEY':'fixture','BRAVE_STORAGE_LICENSE_CONFIRMED':'true'}),patch.object(m,'QUERIES',['N150']),patch.object(m,'request_json',return_value=hit),patch.object(m.time,'sleep'):
             records,states,_=m.sources(self.c)
         self.assertEqual(len(records),5); self.assertTrue(all(r['availability']=='UNKNOWN' for r in records))
+    def test_brave_failure_does_not_skip_browser_adapters(self):
+        settings = {'CHECK_SOURCE': 'all', 'ENABLE_AUTHORIZED_DIRECT_CHECKS': 'true',
+                    'BRAVE_API_KEY': 'fixture', 'BRAVE_STORAGE_LICENSE_CONFIRMED': 'true'}
+        with (patch.dict(os.environ, settings), patch.object(m, 'request_json', side_effect=OSError),
+              patch('browser_source.collect', return_value=([], [])) as vinted,
+              patch('skelbiu_source.collect', return_value=([], [])) as skelbiu):
+            _, statuses, _ = m.sources(self.c)
+        self.assertTrue(any(s['source'] == 'brave' and s['state'] == 'SEARCH_PROVIDER_FAILURE' for s in statuses))
+        vinted.assert_called_once()
+        skelbiu.assert_called_once()
+
+    def test_skelbiu_only_check_does_not_search_vinted_index(self):
+        settings = {'CHECK_SOURCE': 'skelbiu', 'ENABLE_AUTHORIZED_DIRECT_CHECKS': 'true',
+                    'BRAVE_API_KEY': 'fixture', 'BRAVE_STORAGE_LICENSE_CONFIRMED': 'true'}
+        with (patch.dict(os.environ, settings), patch.object(m, 'request_json') as brave,
+              patch('browser_source.collect') as vinted,
+              patch('skelbiu_source.collect', return_value=([], [])) as skelbiu):
+            m.sources(self.c)
+        brave.assert_not_called()
+        vinted.assert_not_called()
+        skelbiu.assert_called_once()
+
+    def test_vinted_card_takes_precedence_over_index_for_same_listing(self):
+        index = dict(self.row(), source='brave_index')
+        card = dict(self.row(price=95), source='authorized_browser_card')
+        with patch.object(m, 'sources', return_value=([index, card], [], [])):
+            m.check()
+        saved = json.loads(self.c.execute('SELECT current_json FROM listings').fetchone()[0])
+        self.assertEqual((saved['source'], saved['price']), ('authorized_browser_card', '95'))
+
+    def test_index_cannot_replace_persisted_browser_evidence(self):
+        card = dict(self.row(price=95), source='authorized_browser_card')
+        m.observe(self.c, card, 'first')
+        self.c.commit()
+        index = dict(self.row(price=70), source='brave_index')
+        with patch.object(m, 'sources', return_value=([index], [], [])):
+            m.check()
+        saved = json.loads(self.c.execute('SELECT current_json FROM listings').fetchone()[0])
+        self.assertEqual((saved['source'], saved['price']), ('authorized_browser_card', '95'))
+
+    def test_startup_recovery_skips_browser_and_summary_when_disabled(self):
+        (self.root/'disabled').touch()
+        at = datetime(2026, 11, 29, 21, tzinfo=timezone.utc)
+        with (patch.dict(os.environ, {'SCHEDULE': 'half_hourly'}), patch.object(m, 'check') as check,
+              patch.object(m, 'daily_summary') as summary):
+            self.assertEqual(m.recover_hourly_gap(self.c, at - timedelta(hours=8), at), at)
+        check.assert_not_called()
+        summary.assert_not_called()
+
     def test_telegram_success_and_restart(self):
         self.c.execute("INSERT INTO search_runs(id) VALUES('x')")
         self.c.execute("INSERT INTO outbox(id,body,state) VALUES('x','report','PENDING')"); self.c.commit()
@@ -129,4 +178,49 @@ class MonitorTests(unittest.TestCase):
         r=self.row(); r['price_basis']='MARKET_DISPLAY'; m.observe(self.c,r,'1')
         r=self.row(price=90); r['price_basis']='MARKET_DISPLAY'
         self.assertEqual(m.observe(self.c,r,'2')[0],'DISPLAY_PRICE_DECREASE_UNVERIFIED')
+    def test_vinted_display_drop_across_card_and_detail(self):
+        for idx, (old_source, new_source) in enumerate((
+            ('authorized_browser_card', 'authorized_browser_detail'),
+            ('authorized_browser_detail', 'authorized_browser_card'),
+        )):
+            with self.subTest(old_source=old_source):
+                url = f'https://www.vinted.lt/items/{500 + idx}-example'
+                old = dict(self.row(url=url), source=old_source, price_basis='MARKET_DISPLAY')
+                new = dict(self.row(url=url, price=90), source=new_source, price_basis='MARKET_DISPLAY')
+                m.observe(self.c, old, 'first')
+                self.assertEqual(m.observe(self.c, new, 'second')[0], 'DISPLAY_PRICE_DECREASE_UNVERIFIED')
+                self.assertEqual(new['last_price_decrease']['amount'], '10')
+
+    def test_seller_price_to_vinted_display_does_not_claim_target_crossing(self):
+        m.observe(self.c, self.row(price=150), 'first')
+        new = dict(self.row(price=100), source='authorized_browser_card', price_basis='MARKET_DISPLAY')
+        self.assertEqual(m.observe(self.c, new, 'second')[0], 'NO_CHANGE')
+        self.assertNotIn('last_price_decrease', new)
+
+    def test_skelbiu_displayed_card_and_detail_asking_prices_are_comparable(self):
+        url = 'https://www.skelbiu.lt/skelbimai/mini-pc-123.html'
+        m.observe(self.c, dict(self.row(url=url), source='skelbiu_card'), 'first')
+        new = dict(self.row(url=url, price=90), source='skelbiu_detail')
+        self.assertEqual(m.observe(self.c, new, 'second')[0], 'PRICE_DROP')
+
+    def test_vinted_drop_after_observation_without_price(self):
+        old = dict(self.row(), source='authorized_browser_detail', price_basis='MARKET_DISPLAY')
+        missing = dict(self.row(price=None), source='authorized_browser_card', price_basis='MARKET_DISPLAY')
+        new = dict(self.row(price=90), source='authorized_browser_card', price_basis='MARKET_DISPLAY')
+        m.observe(self.c, old, 'first')
+        m.observe(self.c, missing, 'second')
+        event, previous_price = m.observe(self.c, new, 'third')
+        self.assertEqual(event, 'DISPLAY_PRICE_DECREASE_UNVERIFIED')
+        self.assertEqual(previous_price['price'], '100')
+        self.assertEqual(new['last_price_decrease']['amount'], '10')
+
+    def test_missing_price_does_not_bridge_incompatible_price_evidence(self):
+        old = dict(self.row(price=110), source='authorized_browser_card', price_basis='MARKET_DISPLAY')
+        unknown = dict(self.row(price=None), source='authorized_browser_card', price_basis='MARKET_DISPLAY')
+        new = dict(self.row(price=90), source='authorized_browser_card', price_basis='MARKET_DISPLAY')
+        m.observe(self.c, old, 'first')
+        m.observe(self.c, self.row(price=105), 'second')
+        m.observe(self.c, unknown, 'third')
+        self.assertEqual(m.observe(self.c, new, 'fourth')[0], 'NO_CHANGE')
+
 if __name__=='__main__': unittest.main()

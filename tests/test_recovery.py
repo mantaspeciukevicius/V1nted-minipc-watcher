@@ -98,6 +98,14 @@ class IncidentTests(unittest.TestCase):
     def test_source_wide_error_can_recover(self):
         for _ in range(3):self.update([self.status(term=None)])
         self.assertEqual(self.update([self.status('AUTHORIZED_BROWSER_CHECK')])[0]['event'],'recovered')
+    def test_source_failure_with_null_query_tracks_source_incident(self):
+        bad = self.status(term=None, query=None)
+        for _ in range(3):
+            events = self.update([bad])
+        self.assertEqual(set(events[0]['issues']), {'source'})
+        good = self.status('AUTHORIZED_BROWSER_CHECK')
+        self.assertEqual(self.update([good])[0]['event'], 'recovered')
+
     def test_multiple_pending_terms_all_must_recover(self):
         for _ in range(3):self.update([self.status(),self.status(term='n150')])
         self.assertEqual(self.update([self.status('AUTHORIZED_BROWSER_CHECK')]),[]);self.assertEqual(self.update([self.status('AUTHORIZED_BROWSER_CHECK','n150')])[0]['event'],'recovered')
@@ -128,25 +136,53 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(self.c.execute('select count(*) from listings').fetchone()[0],0)
 
 class AdapterRecoveryTests(unittest.TestCase):
-    def exercise(self,market,blocked=False):
+    def exercise(self, market, blocked=False, *, block_on_page_two=False, detail_failure=None, card_duplicate=False):
         import sys,types
         from contextlib import ExitStack,nullcontext
         import browser_source,skelbiu_source
         with tempfile.TemporaryDirectory() as directory,ExitStack() as stack:
             root=Path(directory);config=root/'config';config.mkdir();(config/'direct-authorization.json').write_text('{}')
-            (config/'browser.json').write_text(json.dumps({'markets':['lt'],'queries':['N100'],'rotating_queries':[],'max_details':0}))
-            (config/'skelbiu.json').write_text(json.dumps({'frequent_queries':['n100'],'rotating_queries':[],'max_details':0}))
+            (config/'browser.json').write_text(json.dumps({
+                'markets':['lt'], 'queries':['N100','N150'] if card_duplicate else ['N100'],
+                'rotating_queries':[], 'max_details':0,
+            }))
+            (config/'skelbiu.json').write_text(json.dumps({
+                'frequent_queries':['n100'], 'rotating_queries':[], 'max_details':0,
+                'max_search_pages':2 if block_on_page_two else 1,
+            }))
             c=sqlite3.connect(':memory:');c.execute('create table app_settings(key text primary key,value text)');c.execute('create table listings(id text,current_json text)')
-            history=[];pages=[]
+            history=[];pages=[];navigation=[]
+            item_urls = {
+                'vinted': ['https://www.vinted.lt/items/10-mini-pc', 'https://www.vinted.lt/items/20-mini-pc'],
+                'skelbiu': ['https://www.skelbiu.lt/skelbimai/mini-pc-10.html', 'https://www.skelbiu.lt/skelbimai/mini-pc-20.html'],
+            }[market]
+            selected = [{'id':f'{market}:{ident}', 'url':url} for ident,url in zip((10,20),item_urls)]
+            second_page = 'https://www.skelbiu.lt/paieska/n100/2/'
             class Locator:
                 def __init__(self,page,selector):self.page=page;self.selector=selector
                 def inner_text(self,**kw):self.page.body_reads+=1;return 'No results found\nPagal Jūsų paiešką nieko neradome'
                 def count(self):return 0
-                def evaluate_all(self,*a):return []
+                def evaluate_all(self,*a):
+                    if not card_duplicate:
+                        return []
+                    return [{
+                        'url': item_urls[0],
+                        'title': 'Mini PC N150 16GB' if 'N150' in self.page.url else '',
+                        'price': '€110',
+                    }]
             class Page:
                 def __init__(self,index):self.index=index;self.url='';self.body_reads=0
                 def goto(self,url,**kw):
                     self.url=url
+                    navigation.append(url)
+                    if detail_failure is not None:
+                        if url == item_urls[0] and detail_failure == 'timeout':
+                            raise TimeoutError('detail timed out')
+                        return types.SimpleNamespace(status=404 if url in item_urls else 200)
+                    if card_duplicate:
+                        return types.SimpleNamespace(status=200)
+                    if block_on_page_two:
+                        return types.SimpleNamespace(status=403 if url == second_page else 200)
                     if self.index==1 and not blocked:raise RuntimeError('Page crashed')
                     return types.SimpleNamespace(status=403 if blocked else 200)
                 def locator(self,selector):return Locator(self,selector)
@@ -166,9 +202,35 @@ class AdapterRecoveryTests(unittest.TestCase):
             # Override only the test delay; production retains its configured backoff.
             import recovery
             stack.enter_context(patch.object(recovery,'fetch',lambda operation,deadline,cfg,restart,events:fetch(operation,deadline,cfg,restart,events,sleep=lambda _:None)))
+            if block_on_page_two:
+                stack.enter_context(patch('enhancements.page_link', return_value=second_page))
+            detail_plan = stack.enter_context(patch('detail_policy.plan', return_value=(selected if detail_failure or blocked or block_on_page_two else [], {})))
             adapter=browser_source if market=='vinted' else skelbiu_source
-            records,statuses=adapter.collect(root,lambda *a:None,c,config)
-            if blocked:
+            def normalize(c, raw, source):
+                return dict(raw, id=f'{market}:10')
+            records,statuses=adapter.collect(root,normalize,c,config)
+            if card_duplicate:
+                self.assertEqual([r['title'] for r in records], ['Mini PC N150 16GB'])
+                self.assertEqual([s['count'] for s in statuses], [1,0])
+                self.assertEqual([s['duplicate_count'] for s in statuses], [0,1])
+                self.assertEqual([s['listing_ids'] for s in statuses], [['vinted:10'],['vinted:10']])
+                c.close()
+                return
+            if block_on_page_two:
+                self.assertEqual(navigation, ['https://www.skelbiu.lt/paieska/n100/', second_page])
+                self.assertEqual(statuses[-1]['state'], 'ACCESS_BLOCKED')
+                self.assertEqual(statuses[-1]['search_term'], 'n100')
+                detail_plan.assert_not_called()
+            elif detail_failure is not None:
+                item_visits = [url for url in navigation if url in item_urls]
+                self.assertEqual(item_visits, ([item_urls[0]] if detail_failure == 'timeout' else []) + item_urls)
+                self.assertEqual(statuses[-1]['details_attempted'], 2)
+                item_statuses = {s['query']: s['state'] for s in statuses if s.get('query') in item_urls}
+                self.assertEqual(item_statuses[item_urls[0]], 'SEARCH_PROVIDER_FAILURE' if detail_failure == 'timeout' else 'SOURCE_UNAVAILABLE')
+                self.assertEqual(item_statuses[item_urls[1]], 'SOURCE_UNAVAILABLE')
+                self.assertTrue(list(root.glob('*evidence/*/item-10.txt')))
+            elif blocked:
+                detail_plan.assert_not_called()
                 self.assertEqual(statuses[-1]['state'],'ACCESS_BLOCKED');self.assertEqual(history,['open1','close1']);self.assertEqual(pages[0].body_reads,0);self.assertTrue((root/('browser-access-paused.json' if market=='vinted' else 'skelbiu-access-paused.json')).exists())
             else:
                 self.assertEqual(statuses[-1]['state'],'NO_USABLE_RESULTS');self.assertEqual(history,['open1','close1','open2','close2']);self.assertTrue(statuses[-1]['navigation_retry_events'][0]['recovered'])
@@ -177,3 +239,18 @@ class AdapterRecoveryTests(unittest.TestCase):
     def test_skelbiu_crash_restarts_before_extraction(self):self.exercise('skelbiu')
     def test_vinted_http_block_never_retries(self):self.exercise('vinted',True)
     def test_skelbiu_http_block_never_retries(self):self.exercise('skelbiu',True)
+
+    def test_skelbiu_second_page_block_prevents_detail_checks(self):
+        self.exercise('skelbiu', block_on_page_two=True)
+
+    def test_skelbiu_item_http_error_does_not_prevent_next_detail(self):
+        self.exercise('skelbiu', detail_failure='http')
+
+    def test_skelbiu_exhausted_item_timeout_does_not_prevent_next_detail(self):
+        self.exercise('skelbiu', detail_failure='timeout')
+
+    def test_vinted_exhausted_item_timeout_does_not_prevent_next_detail(self):
+        self.exercise('vinted', detail_failure='timeout')
+
+    def test_vinted_titled_duplicate_replaces_placeholder_without_double_counting(self):
+        self.exercise('vinted', card_duplicate=True)

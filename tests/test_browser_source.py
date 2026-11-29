@@ -1,9 +1,20 @@
 import json, os, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
-from browser_source import access_problem, availability, price_from_text, source_config, collect
+from browser_source import candidate_card_title, access_problem, availability, price_from_text, source_config, collect
 
 class BrowserTests(unittest.TestCase):
+    def test_titleless_soyo_card_uses_slug_only_for_discovery(self):
+        card = {'url': 'https://www.vinted.lt/items/11007400615-mini-pc-komputer-soyo-m4-mini?referrer=catalog',
+                'title': '', 'price': '€135.67'}
+        self.assertEqual(candidate_card_title(card), ('Vinted listing 11007400615', True))
+        self.assertIsNone(candidate_card_title(dict(card, title='Nokia N97')))
+        self.assertIsNone(candidate_card_title(dict(card, url='https://www.vinted.lt/items/8-nokia-n97')))
+
+    def test_lithuanian_mini_computer_is_a_candidate_without_hardware(self):
+        title = 'Mini kompiuteris naudotas'
+        self.assertEqual(candidate_card_title({'title': title}), (title, False))
+
     def test_eur(self): self.assertEqual(price_from_text('95,00 €'),('95.00','EUR'))
     def test_prefix_eur(self): self.assertEqual(price_from_text('€ 95.50'),('95.50','EUR'))
     def test_pln(self): self.assertEqual(price_from_text('400,00 zł'),('400.00','PLN'))

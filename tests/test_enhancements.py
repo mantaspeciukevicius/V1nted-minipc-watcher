@@ -49,3 +49,11 @@ class EnhancementsTests(unittest.TestCase):
  def test_stale_asking_does_not_create_fee(self):
   costs,_=fee_evidence('110,00 €\n116,20 €įsk. Vinted mokestį',100,'url','stamp')
   self.assertNotIn('buyer_fee',costs)
+
+ def test_conflicting_fee_inclusive_totals_are_ambiguous(self):
+  costs,_=fee_evidence('€100\n€105.70incl. Vinted fee\n€116incl. Vinted fee',100,'url','stamp')
+  self.assertNotIn('buyer_fee',costs)
+
+ def test_partial_fee_inclusive_price_does_not_create_fee(self):
+  costs,_=fee_evidence('100,00 €\n1 105,70 €įsk. Vinted mokestį',100,'url','stamp')
+  self.assertNotIn('buyer_fee',costs)

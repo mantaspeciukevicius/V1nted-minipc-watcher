@@ -1,5 +1,13 @@
 """Conservative seller-configuration evidence in Lithuanian, Polish and English."""
 import re
+from decimal import Decimal
+
+EUR_NUMBER = r'\d+(?:[.,]\d{1,2})?'
+VINTED_FEE_TOTAL = re.compile(
+    rf'^\s*(?:({EUR_NUMBER})\s*€\s*įsk\.?\s*Vinted mokestį|'
+    rf'€\s*({EUR_NUMBER})\s*incl\.?\s*Vinted fee)\s*$',
+    re.I | re.M,
+)
 
 def evidence(text):
     t=text.lower();flags=[]
@@ -12,14 +20,28 @@ def evidence(text):
     }
     for flag,pattern in patterns.items():
         if re.search(pattern,t,re.S): flags.append(flag)
-    # Shipping/collection charges are not a second computer configuration.
-    offer_lines=[line for line in t.splitlines() if not re.search(r'siuntim|pristatym|wysyłk|dostaw|shipping|delivery',line)]
-    amounts=set(re.findall(r'\b\d+(?:[.,]\d+)?\s*(?:€|eur)', '\n'.join(offer_lines)))
+    # Exclude marketplace fee totals and shipping charges from configuration pricing.
+    offer_lines=[line for line in VINTED_FEE_TOTAL.sub('', t).splitlines() if not re.search(r'siuntim|pristatym|wysyłk|dostaw|shipping|delivery',line)]
+    amounts = {
+        Decimal((prefix or suffix).replace(',', '.'))
+        for prefix, suffix in re.findall(
+            rf'€\s*({EUR_NUMBER})(?!\d|[.,]\d)|(?<![\w.,])({EUR_NUMBER})\s*(?:€|eur\b)',
+            '\n'.join(offer_lines),
+        )
+    }
     if len(amounts)>1: flags.append('MULTIPLE_CONFIGURATION_PRICES')
     return flags
 
 def memory_text(text):
-    # Strip explicit supported/upgrade capacities before installed RAM extraction.
-    unit=r'(?:gb|go|гб|gib|mb)'
-    labels=r'(?:supports?(?:\s+up\s+to)?|up\s+to|max(?:imum)?(?:\s+supported)?(?:\s+(?:ram|memory))?|palaiko(?:\s+iki)?|maksimaliai|maksimali(?:\s+atmintis)?|maksymalnie|maksymalna(?:\s+pamięć)?|obsługuje(?:\s+do)?|rozbudowa\s+do|galima\s+(?:padidinti|išplėsti)\s+iki)'
-    return re.sub(labels+r'\s*[:=]?\s*\d+\s*'+unit,'',text,flags=re.I)
+    # Strip supported capacities before installed RAM extraction.
+    unit = r'(?:gb|go|гб|gib|mb)'
+    number = rf'(?:[124]\s*[x×]\s*)?\d+\s*{unit}\b'
+    capacity = rf'{number}(?:\s*(?:[+/]|\bor\b)\s*{number})*'
+    memory = r'(?:ram|memory|(?:lp)?ddr[345]|(?:operatyvioji\s+)?atmintis|pamięć)(?:\s+(?:ram|(?:lp)?ddr[345]))?'
+    limits = (
+        r'supports?(?:\s+up\s+to)?|up\s+to|max(?:imum)?(?:\s+supported)?'
+        r'|palaiko(?:\s+iki)?|maksimaliai|maksimali|maksymalnie|maksymalna'
+        r'|obsługuje(?:\s+do)?|rozbudowa\s+do|galima\s+(?:padidinti|išplėsti)\s+iki|iki'
+    )
+    text = re.sub(rf'\b(?:{limits})\s*(?:{memory})?\s*[:=]?\s*{capacity}', '', text, flags=re.I)
+    return re.sub(rf'\b{capacity}(?:\s+{memory})?\s+(?:maximum|max|supported)\b', '', text, flags=re.I)

@@ -229,9 +229,22 @@ def observe(c,r,run_id):
     r['original_asking_price']=comparable[0]['amount'] if comparable else r['price']
     prices=[Decimal(x['amount']) for x in comparable]+([Decimal(r['price'])] if r['price'] is not None else [])
     r['lowest_asking_price']=str(min(prices)) if prices else None
-    if prev and r['price'] is not None and prev['price'] is not None and r['currency']==prev['currency'] and Decimal(r['price'])<Decimal(prev['price']):
-        decrease=Decimal(prev['price'])-Decimal(r['price'])
-        r['last_price_decrease']={'amount':str(decrease),'currency':r['currency'],'percent':float(decrease/Decimal(prev['price'])*100) if Decimal(prev['price']) else None,'observed_at':r['observed_at'],'basis':r['price_basis']}
+    from notifications import comparable_prices, price_basis
+    previous_price = prev
+    if prev and prev['price'] is None and r['price'] is not None and history:
+        # A price-less observation must not erase the last known asking price.
+        # Use the latest priced observation even if its evidence is incompatible.
+        row = c.execute(
+            "SELECT body FROM listing_observations WHERE listing_id=? AND json_extract(body, '$.price') IS NOT NULL ORDER BY id DESC LIMIT 1",
+            (r['id'],),
+        ).fetchone()
+        previous_price = json.loads(row[0]) if row else None
+    comparable_now = comparable_prices(r, previous_price)
+    price_decreased = comparable_now and Decimal(r['price']) < Decimal(previous_price['price'])
+    if price_decreased:
+        before = Decimal(previous_price['price'])
+        decrease = before - Decimal(r['price'])
+        r['last_price_decrease']={'amount':str(decrease),'currency':r['currency'],'percent':float(decrease/before*100) if before else None,'observed_at':r['observed_at'],'basis':price_basis(r)}
     elif prev and prev.get('last_price_decrease'): r['last_price_decrease']=prev['last_price_decrease']
     body=json.dumps(r,sort_keys=True); digest=hashlib.sha256(body.encode()).hexdigest()
     if c.execute('SELECT 1 FROM listing_observations WHERE digest=?',(digest,)).fetchone(): return 'NO_CHANGE',None
@@ -239,10 +252,12 @@ def observe(c,r,run_id):
     if not prev: event='NEW_VERIFIED_MATCH' if confirmed(r) else 'NEW_UNVERIFIED_CANDIDATE'
     elif confirmed(r) and not confirmed(prev): event='NEW_VERIFIED_MATCH'
     elif r.get('deal_state') in {'WITHIN_CPU_TARGET','NEGOTIATION_CANDIDATE'} and prev['classification'] in {'NEEDS_MANUAL_REVIEW','REJECTED'} and r['classification'] in {'VERIFIED_MATCH','LIKELY_MATCH_UNVERIFIED'}: event='NEW_UNVERIFIED_CANDIDATE'
-    elif r['source']==prev['source'] and r['price'] is not None and prev['price'] is not None and r['currency']==prev['currency']:
-        if Decimal(r['price'])<Decimal(prev['price']): event='DISPLAY_PRICE_DECREASE_UNVERIFIED' if r.get('price_basis')=='MARKET_DISPLAY' or prev.get('price_basis')=='MARKET_DISPLAY' else 'PRICE_DROP'
-        elif Decimal(r['price'])>Decimal(prev['price']): event='PRICE_INCREASE'
-    if prev and prev.get('deal_state') in {'ABOVE_CPU_TARGET','ABOVE_HARD_LIMIT'} and r.get('deal_state')=='WITHIN_CPU_TARGET' and r['price'] is not None and prev['price'] is not None and r['currency']==prev['currency'] and Decimal(r['price'])<Decimal(prev['price']): event='CROSSED_CPU_TARGET'
+    elif price_decreased:
+        event='DISPLAY_PRICE_DECREASE_UNVERIFIED' if price_basis(r)=='MARKET_DISPLAY' else 'PRICE_DROP'
+    elif comparable_now and Decimal(r['price']) > Decimal(previous_price['price']):
+        event='PRICE_INCREASE'
+    if price_decreased and previous_price.get('deal_state') in {'ABOVE_CPU_TARGET','ABOVE_HARD_LIMIT'} and r.get('deal_state')=='WITHIN_CPU_TARGET':
+        event='CROSSED_CPU_TARGET'
     if prev and prev['availability'] in DEAD and confirmed(r): event='RETURNED_TO_AVAILABLE'
     c.execute('INSERT INTO listings VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen,current_json=excluded.current_json',(r['id'],r['url'],r['observed_at'],r['observed_at'],body))
     c.execute('INSERT INTO listing_observations(listing_id,observed_at,source,digest,body) VALUES(?,?,?,?,?)',(r['id'],r['observed_at'],r['source'],digest,body))
@@ -253,7 +268,7 @@ def observe(c,r,run_id):
     eligible=event!='PRICE_INCREASE' and r.get('deal_state','WITHIN_CPU_TARGET') in {'WITHIN_CPU_TARGET','NEGOTIATION_CANDIDATE'} and in_buyer_scope(r) and r['classification']!='REJECTED' and r['availability'] not in DEAD
     if event!='NO_CHANGE' and eligible:
         c.execute('INSERT OR IGNORE INTO alerts_sent VALUES(?,?,?,?,NULL)',(eid,r['id'],event,run_id))
-        return event,prev
+        return event, previous_price if event in {'PRICE_DROP','DISPLAY_PRICE_DECREASE_UNVERIFIED','CROSSED_CPU_TARGET'} else prev
     return 'NO_CHANGE',prev
 
 def load_file(p):
@@ -269,6 +284,49 @@ def health(c,source,state,detail):
 
 QUERIES=['N100 mini PC','N100 16GB','N150 16GB','N97 16GB','Beelink N100','GMKtec N150','mini komputer N100','mini PC 16 Go N100','mini Rechner N100','mini ordinateur Intel N100','NiPoGi N97','Chuwi Larkbox','ACEMAGIC N150','MINISFORUM N100','Trigkey N100','Firebat N100','BMAX N100','Morefine N100','Topton N100','Kingnovy N100']
 
+def collect_brave(c, records, statuses):
+    key = os.getenv('BRAVE_API_KEY')
+    if not key or not envbool('BRAVE_STORAGE_LICENSE_CONFIRMED'):
+        state = 'DISABLED' if envbool('ENABLE_AUTHORIZED_DIRECT_CHECKS') else 'UNAVAILABLE'
+        message = 'API key and plan permitting result storage required'
+        statuses.append({'source': 'brave', 'state': state, 'error': message})
+        health(c, 'brave', state, message)
+        return
+
+    query = None
+    try:
+        cfg = Path('/config/search.json')
+        queries = json.loads(cfg.read_text()).get('queries', QUERIES) if cfg.exists() else QUERIES
+        market = os.getenv('BUYER_MARKET')
+        domains = [market.lower()] if market else ['lt', 'pl', 'fi', 'lv', 'ee']
+        for domain in domains:
+            for term in queries:
+                query = f'site:vinted.{domain}/items/ {term}'
+                result = request_json('https://api.search.brave.com/res/v1/web/search?' + urlencode({'q': query, 'count': 20}),
+                                      {'X-Subscription-Token': key, 'Accept': 'application/json'})
+                count = 0
+                for hit in result.get('web', {}).get('results', []):
+                    try:
+                        record = normalize(c, {'url': hit.get('url', ''), 'title': hit.get('title', ''),
+                                               'description': hit.get('description', '')}, 'brave_index')
+                    except ValueError:
+                        continue
+                    records.append(record)
+                    count += 1
+                statuses.append({'source': 'brave', 'query': query, 'state': 'INDEXED_DISCOVERY_ONLY', 'count': count})
+                health(c, 'brave', 'OK', query)
+                time.sleep(float(os.getenv('SEARCH_INTERVAL_SECONDS', '1.1')))
+    except Exception as e:
+        code = getattr(e, 'code', None)
+        state = 'RATE_LIMIT' if code == 429 else 'ACCESS_BLOCKED' if code in {401, 403} else 'SEARCH_PROVIDER_FAILURE'
+        error = type(e).__name__
+        status = {'source': 'brave', 'state': state, 'error': error}
+        if query is not None:
+            status['query'] = query
+        statuses.append(status)
+        health(c, 'brave', state, error)
+
+
 def sources(c):
     records=[]; statuses=[]; files=[]
     for p in sorted((ROOT/'inbox').glob('*')):
@@ -281,32 +339,12 @@ def sources(c):
         except Exception as e: statuses.append({'source':p.name,'state':'PARSING_FAILURE','error':type(e).__name__+': '+str(e)[:150]})
     health(c,'manual_import','PARSING_FAILURE' if any(s['state']=='PARSING_FAILURE' for s in statuses) else 'OK','Inbox read; '+str(len(records))+' observations')
     c.commit()
-    key=os.getenv('BRAVE_API_KEY')
-    if not key or not envbool('BRAVE_STORAGE_LICENSE_CONFIRMED'):
-        statuses.append({'source':'brave','state':'DISABLED' if envbool('ENABLE_AUTHORIZED_DIRECT_CHECKS') else 'UNAVAILABLE','error':'API key and plan permitting result storage required'})
-        health(c,'brave','DISABLED' if envbool('ENABLE_AUTHORIZED_DIRECT_CHECKS') else 'UNAVAILABLE','Not configured / storage license not confirmed')
+    selected_source = os.getenv('CHECK_SOURCE', 'all')
+    if selected_source in {'all', 'vinted'}:
+        collect_brave(c, records, statuses)
     else:
-        cfg=Path('/config/search.json')
-        queries=json.loads(cfg.read_text()).get('queries',QUERIES) if cfg.exists() else QUERIES
-        domains=[os.environ['BUYER_MARKET'].lower()] if os.getenv('BUYER_MARKET') else ['lt','pl','fi','lv','ee']
-        for domain in domains:
-            for query in queries:
-                q=f'site:vinted.{domain}/items/ {query}'
-                try:
-                    result=request_json('https://api.search.brave.com/res/v1/web/search?'+urlencode({'q':q,'count':20}),{'X-Subscription-Token':key,'Accept':'application/json'})
-                    count=0
-                    for hit in result.get('web',{}).get('results',[]):
-                        try:
-                            records.append(normalize(c,{'url':hit['url'],'title':hit.get('title',''),'description':hit.get('description','')},'brave_index')); count+=1
-                        except ValueError: pass
-                    statuses.append({'source':'brave','query':q,'state':'INDEXED_DISCOVERY_ONLY','count':count}); health(c,'brave','OK',q)
-                    time.sleep(float(os.getenv('SEARCH_INTERVAL_SECONDS','1.1')))
-                except Exception as e:
-                    code=getattr(e,'code',None)
-                    state='RATE_LIMIT' if code==429 else 'ACCESS_BLOCKED' if code in {401,403} else 'SEARCH_PROVIDER_FAILURE'
-                    statuses.append({'source':'brave','query':q,'state':state,'error':type(e).__name__}); health(c,'brave',state,type(e).__name__)
-                    return records,statuses,files
-    if envbool('ENABLE_AUTHORIZED_DIRECT_CHECKS') and os.getenv('CHECK_SOURCE','all') in {'all','vinted'}:
+        statuses.append({'source': 'brave', 'state': 'DISABLED', 'error': 'Not selected by --source'})
+    if envbool('ENABLE_AUTHORIZED_DIRECT_CHECKS') and selected_source in {'all','vinted'}:
         c.commit()
         try:
             from browser_source import collect
@@ -319,7 +357,7 @@ def sources(c):
             health(c,'authorized_browser','FAILED',type(e).__name__)
     else:
         statuses.append({'source':'direct_vinted','state':'DISABLED','error':'Not selected by --source' if envbool('ENABLE_AUTHORIZED_DIRECT_CHECKS') else 'Authorized browser access not enabled'})
-    if envbool('ENABLE_AUTHORIZED_DIRECT_CHECKS') and os.getenv('CHECK_SOURCE','all') in {'all','skelbiu'}:
+    if envbool('ENABLE_AUTHORIZED_DIRECT_CHECKS') and selected_source in {'all','skelbiu'}:
         try:
             from skelbiu_source import collect as collect_skelbiu
             rr,ss=collect_skelbiu(ROOT,normalize,c); records+=rr; statuses+=ss
@@ -405,16 +443,24 @@ def check(kind='manual',slot=None):
         except Exception as e:
             records,files=[],[]
             statuses=[{'source':'source_pipeline','state':'SEARCH_PROVIDER_FAILURE','error':type(e).__name__}]
-        # Prefer manual evidence over indexed snippets for a shared identity.
-        unique={}
+        # A search index is a lead, so live cards, details and manual imports take precedence.
+        evidence_order = {'brave_index': 0, 'authorized_browser_card': 1, 'skelbiu_card': 1,
+                          'authorized_browser_detail': 2, 'skelbiu_detail': 2, 'manual_import': 3}
+        unique = {}
         for r in records:
-            if r['id'] not in unique or r['source']=='manual_import' or (r['source']=='authorized_browser_detail' and unique[r['id']]['source']!='manual_import'): unique[r['id']]=r
-        records=list(unique.values()); events=[]
-        known_ids={row[0] for row in c.execute('SELECT id FROM listings')}
+            previous = unique.get(r['id'])
+            if (previous is None or r['source'] == 'manual_import'
+                    or evidence_order.get(r['source'], 0) > evidence_order.get(previous['source'], 0)):
+                unique[r['id']] = r
+        records = list(unique.values())
+        events = []
+        known_ids = {row[0] for row in c.execute('SELECT id FROM listings')}
         with c:
             for r in records:
-                old=c.execute('SELECT current_json FROM listings WHERE id=?',(r['id'],)).fetchone()
-                if old and r['source']=='brave_index' and json.loads(old[0])['source']=='manual_import': continue
+                if r['source'] == 'brave_index' and r['id'] in known_ids:
+                    old = c.execute('SELECT current_json FROM listings WHERE id=?', (r['id'],)).fetchone()
+                    if json.loads(old[0])['source'] != 'brave_index':
+                        continue
                 e,p=observe(c,r,run_id)
                 if e in {'NEW_VERIFIED_MATCH','NEW_UNVERIFIED_CANDIDATE','PRICE_DROP','DISPLAY_PRICE_DECREASE_UNVERIFIED','RETURNED_TO_AVAILABLE','CROSSED_CPU_TARGET'}: events.append((r,e,p))
             from search_quality import record_run
@@ -504,6 +550,8 @@ def status(c):
     return dict(failure_watch={row[0].split(':',1)[1]:json.loads(row[1]) for row in c.execute("SELECT key,value FROM app_settings WHERE key LIKE 'failure_watch:%'")},watchlist_count=len(watchlist(c)),database_health=c.execute('PRAGMA quick_check').fetchone()[0],next_scheduled=next_run().isoformat(),last_scheduled=dict(r) if (r:=c.execute("SELECT id,started,completed,outcome,slot FROM search_runs WHERE kind='scheduled' ORDER BY started DESC LIMIT 1").fetchone()) else None,last_run=dict(r) if (r:=c.execute('SELECT id,started,completed,outcome FROM search_runs ORDER BY started DESC LIMIT 1').fetchone()) else None,sources=[dict(r) for r in c.execute('SELECT * FROM source_health')],last_telegram_report=dict(r) if (r:=c.execute("SELECT id FROM outbox WHERE state='DELIVERED' ORDER BY rowid DESC LIMIT 1").fetchone()) else None,outbox=[dict(r) for r in c.execute('SELECT id,state,attempts,error FROM outbox WHERE state="PENDING"')],notification_mode=os.getenv('NOTIFY_MODE','deals_and_daily'),telegram_enabled=envbool('ENABLE_TELEGRAM'),next_daily_report=next_daily_report().isoformat(),confirmed_deals=sum(confirmed(r) for r in matches),unverified_candidates=sum(in_buyer_scope(r) and r['classification']!='REJECTED' and not confirmed(r) and r['availability'] not in DEAD for r in matches),monitoring=not (ROOT/'disabled').exists(),heartbeat=(ROOT/'heartbeat').read_text() if (ROOT/'heartbeat').exists() else None)
 
 def recover_hourly_gap(c,cursor,at):
+    if (ROOT/'disabled').exists():
+        return at
     if os.getenv('SCHEDULE','hourly').lower() not in ('hourly','half_hourly'): return cursor
     first=next_run(cursor)
     if first.astimezone(UTC)>at: return cursor

@@ -1,8 +1,11 @@
 """Bounded discovery, explicit fee evidence, and diagnostic retention."""
 import json,re,os,shutil
+from decimal import Decimal
 from pathlib import Path
 from datetime import datetime,timezone,timedelta
 from urllib.parse import urljoin,urlsplit,parse_qs
+
+from configuration import EUR_NUMBER, VINTED_FEE_TOTAL
 
 def next_page(links,current):
     base=urlsplit(current)
@@ -23,15 +26,18 @@ def page_link(page,current):
 def fee_evidence(text,asking,url,stamp):
     """Only the explicitly displayed fee-inclusive EUR total; shipping from is a lower bound."""
     costs={};notes=[]
-    number=r'(\d+(?:[.,]\d{1,2})?)'
-    total=re.search(number+r'\s*€\s*įsk\.?\s*Vinted mokestį|€\s*'+number+r'\s*incl\.?\s*Vinted fee',text,re.I)
-    if total and asking is not None:
-        from decimal import Decimal
-        inclusive=Decimal((total[1] or total[2]).replace(',','.'));amount=inclusive-Decimal(str(asking))
-        asking_lines=re.findall(r'(?m)^\s*(?:€\s*'+number+r'|'+number+r'\s*€)\s*$',text)
-        asking_seen=any(Decimal((a or b).replace(',','.'))==Decimal(str(asking)) for a,b in asking_lines)
-        if amount>=0 and asking_seen:
-            costs['buyer_fee']=dict(amount=str(amount),currency='EUR',status='confirmed',source=url+' (displayed fee-inclusive total minus asking price)',timestamp=stamp)
+    number = f'({EUR_NUMBER})'
+    totals = {
+        Decimal((suffix or prefix).replace(',', '.'))
+        for suffix, prefix in VINTED_FEE_TOTAL.findall(text)
+    }
+    if len(totals) == 1 and asking is not None:
+        asking_amount = Decimal(str(asking))
+        asking_lines = re.findall(r'(?m)^\s*(?:€\s*'+number+r'|'+number+r'\s*€)\s*$', text)
+        asking_seen = any(Decimal((a or b).replace(',', '.')) == asking_amount for a, b in asking_lines)
+        amount = totals.pop() - asking_amount
+        if amount >= 0 and asking_seen:
+            costs['buyer_fee'] = dict(amount=str(amount), currency='EUR', status='confirmed', source=url+' (displayed fee-inclusive total minus asking price)', timestamp=stamp)
     ship=re.search(r'(?:Siuntimas|Shipping)\s*\n\s*(?:nuo|from)\s*'+number+r'\s*€|Shipping\s*\n\s*from\s*€\s*'+number,text,re.I)
     if ship:
         costs['seller_shipping']=dict(amount=(ship[1] or ship[2]).replace(',','.'),currency='EUR',status='estimated',source=url+' (advertised starting price; checkout required)',timestamp=stamp,lower_bound=True)

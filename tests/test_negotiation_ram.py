@@ -12,6 +12,35 @@ class NegotiationRamTests(unittest.TestCase):
   self.assertEqual(parse('N100 8GB RAM+256GB M.2 SSD supports up to 16GB')[2],'REJECTED')
  def test_conflicting_memory(self):
   self.assertIsNone(parse('N100 8GB RAM or 16GB RAM 256GB M.2 SSD')[1])
+ def test_supported_memory_layout_is_not_installed_ram(self):
+  for specs in ('supports 2x8GB RAM', 'supports DDR5 16 GB RAM',
+                'supports 8GB or 16GB RAM', 'palaiko iki 8GB + 8GB RAM'):
+   with self.subTest(specs=specs):
+    self.assertEqual(parse(f'N100 {specs}'), ('N100', None, 'NEEDS_MANUAL_REVIEW'))
+
+ def test_non_ram_capacity_does_not_qualify(self):
+  for specs in ('256 GB PCIe 3.0 NVMe SSD', 'SSD M.2 256GB', '16 GB VRAM', '2x8 GB SSD'):
+   with self.subTest(specs=specs):
+    self.assertEqual(parse(f'N100 {specs}'), ('N100', None, 'NEEDS_MANUAL_REVIEW'))
+    self.assertEqual(parse(f'N100 16GB RAM; {specs}')[:2], ('N100', 16))
+
+ def test_other_cpu_family_can_conflict_with_approved_model(self):
+  for other_cpu in ('Celeron N5105', 'Core i5-6500T'):
+   with self.subTest(other_cpu=other_cpu):
+    self.assertEqual(parse(f'Mini PC Intel N100 / {other_cpu}, 16GB RAM'),
+                     (None, 16, 'NEEDS_MANUAL_REVIEW'))
+
+ def test_configuration_options_with_prefixed_euros(self):
+  self.assertEqual(parse('N100 16GB RAM; €110 / €150')[2], 'NEEDS_MANUAL_REVIEW')
+  self.assertEqual(parse('N100 16GB RAM; €110 / 110.00 EUR')[2], 'LIKELY_MATCH_UNVERIFIED')
+
+ def test_vinted_fee_total_is_not_a_second_configuration_price(self):
+  for display in ('€135.67\n\n€143.15incl. Vinted fee',
+                  '135,67 €\n\n143,15 €įsk. Vinted mokestį'):
+   with self.subTest(display=display):
+    self.assertEqual(parse(f'Mini PC\n{display}\nIntel N150\n12 GB RAM DDR5'),
+                     ('N150', 12, 'LIKELY_MATCH_UNVERIFIED'))
+
  def test_negotiation_band(self):
   with patch.dict(os.environ,{'NEGOTIATION_MARGIN_PERCENT':'20','MAX_ASKING_PRICE_EUR':'175'}):
    for amount,state in [(120,'WITHIN_CPU_TARGET'),(140,'NEGOTIATION_CANDIDATE'),(144,'NEGOTIATION_CANDIDATE'),(145,'ABOVE_CPU_TARGET'),(180,'ABOVE_HARD_LIMIT')]:

@@ -11,32 +11,59 @@ def minimum_ram():
 
 def cpu_models(text):
     t=re.sub(r'\b([4-9]\d{3})[ -]+u\b',r'\1u',text.lower())
-    found=set('N'+v for v in re.findall(r'\bn\s*[- ]?(95|97|100|150|200|250|300|305|350|355)\b',t))
-    found.update(v.upper() for v in re.findall(r'\b([4-9]\d{3}u)\b',t))
+    found = {'N' + model for model in re.findall(
+        r'\bn\s*-?\s*(95|97|100|150|200|250|300|305|350|355|[345]\d{3})\b', t
+    )}
+    found.update(model.upper() for model in re.findall(r'\b([4-9]\d{3}u)\b', t))
+    found.update(
+        f'{series.upper()}-{model.upper()}'
+        for series, model in re.findall(r'\b(i[3579])[- ]*(\d{3,5}[a-z]{0,3})\b', t)
+    )
     return found
+
+def installed_ram(text):
+    unit = r'(?:gb|go|гб|gib)\b'
+    non_ram = r'(?:ssd|nvme|hdd|emmc|storage|disk(?:as)?|dysk|flash|rom|vram|gddr[34567]x?|(?:video|graphics)\s+memory)\b'
+    interface = r'(?:m\.?2|sata|pcie(?:\s+\d(?:\.\d)?)?)\b'
+    preceding = re.compile(rf'\b(?:{non_ram}(?:\s+{interface})?|{interface})\s*[:=]?\s*$')
+    following = re.compile(rf'\s*(?:{interface}\s*)?{non_ram}')
+    values = []
+
+    def labeled_non_ram(match):
+        return preceding.search(match.string[:match.start()]) or following.match(match.string, match.end())
+
+    def collect_modules(match, amount):
+        if not labeled_non_ram(match):
+            values.append(amount)
+        return ' '
+
+    def collect_mixed_modules(match):
+        if labeled_non_ram(match):
+            return match[0]
+        values.append(int(match[1]) + int(match[2]))
+        return ' '
+
+    modules = rf'\b([124])\s*x\s*(\d+)\s*{unit}'
+    text = re.sub(modules, lambda m: collect_modules(m, int(m[1]) * int(m[2])), text)
+    mixed = rf'\b(4|8|12|16|24|32)\s*{unit}\s*\+\s*(4|8|12|16|24|32)\s*{unit}'
+    text = re.sub(mixed, collect_mixed_modules, text)
+    mb = r'\b(4096|6144|8192|12288|16384|20480|24576|32768|40960|49152|65536|98304|131072|262144)\s*mb\s*(?:ram|ddr[345])'
+    values.extend(int(match[1]) // 1024 for match in re.finditer(mb, text) if not labeled_non_ram(match))
+    single = rf'\b(2|4|6|8|12|16|20|24|32|36|40|48|64|96|128|192|256)\s*{unit}'
+    for match in re.finditer(single, text):
+        if not labeled_non_ram(match):
+            values.append(int(match[1]))
+    return values[0] if values and len(set(values)) == 1 else None
 
 def parse(text):
     from configuration import memory_text, evidence
-    flags=evidence(text)
-    t=memory_text(text.lower().replace('×','x'))
-    t=re.sub(r'\b([4-9]\d{3})[ -]+u\b',r'\1u',t)
-    found=cpu_models(t)
-    cpu=next(iter(found)) if len(found)==1 else None
-    clean=re.sub(r'(supports?(?:\s+up\s+to)?|up to|max(?:imum)?|maksimali|iki)\s*\d+\s*(?:gb|go|гб|gib)', '',t)
-    clean=re.sub(r'\b\d+\s*(?:gb|go|гб|gib)\s*(?:maximum|max\b|supported)', '',clean)
-    clean=re.sub(r'(?:max(?:imum)?|maksimali)\s*(?:supported\s*)?(?:ram|memory|atmintis)?\s*[:=]?\s*\d+\s*(?:gb|go|гб|gib)', '',clean)
+    flags = evidence(text)
+    t = text.lower().replace('×', 'x')
+    found = cpu_models(t)
+    cpu = next(iter(found)) if len(found) == 1 else None
     incomplete=bool(re.search(r'barebones?|without\s+ram|no\s+ram|be\s+(?:ram|atminties)|ram\s+(?:optional|sold separately)|\d+\s*gb.{0,15}(?:optional|papildomai|atskirai)|(?:optional|upgrade|papildomai).{0,25}\d+\s*gb',t))
-    mixed=re.compile(r'\b(4|8|12|16|24|32)\s*(?:gb|go|гб|gib)\s*\+\s*(4|8|12|16|24|32)\s*(?:gb|go|гб|gib)(?:\s*(?:ram|ddr[345]))?',re.I)
-    mixed_values=[int(m[1])+int(m[2]) for m in mixed.finditer(clean) if not re.match(r'\s*(?:ssd|nvme|emmc|hdd|storage|disk)',clean[m.end():])]
-    if mixed_values: clean=mixed.sub('',clean)
-    values=[int(a)*int(b) for a,b in re.findall(r'\b([124])\s*x\s*(\d+)\s*(?:gb|go|гб|gib)',clean)]
-    values += mixed_values
-    clean=re.sub(r'\b[124]\s*x\s*\d+\s*(?:gb|go|гб|gib)','',clean)
-    values += [int(v)//1024 for v in re.findall(r'\b(4096|6144|8192|12288|16384|20480|24576|32768|40960|49152|65536|98304|131072|262144)\s*mb\s*(?:ram|ddr[345])',clean)]
-    for m in re.finditer(r'\b(2|4|6|8|12|16|20|24|32|36|40|48|64|96|128|192|256)\s*(?:gb|go|гб|gib)\b',clean):
-        if not re.match(r'\s*(?:m\.?2\s*)?(ssd|nvme|hdd|emmc|storage|disk|diskas|dysk|flash|rom)',clean[m.end():]) and not re.search(r'(?:ssd|nvme|hdd|emmc|storage|disk|diskas|dysk|flash|rom)\s*[:=]?\s*$',clean[max(0,m.start()-12):m.start()]): values.append(int(m[1]))
-    incomplete=incomplete or bool(set(flags)&{'RAM_NOT_INSTALLED','OPTIONAL_CONFIGURATION'})
-    ram=values[0] if values and len(set(values))==1 and not incomplete else None
+    incomplete = incomplete or bool(set(flags) & {'RAM_NOT_INSTALLED', 'OPTIONAL_CONFIGURATION'})
+    ram = None if incomplete else installed_ram(memory_text(t))
     policy=policies().get(cpu,{})
     cls='REJECTED' if ram is not None and ram<minimum_ram() else 'LIKELY_MATCH_UNVERIFIED' if cpu and ram and policy.get('status')=='approved' else 'NEEDS_MANUAL_REVIEW'
     if re.search(r'\b(charger|compatible with|power supply|chargeur|ladegerät)\b',t) and not re.search(r'\b(mini\s*(pc|computer)|komputer|ordinateur|rechner)\b',t): cpu=None; cls='NEEDS_MANUAL_REVIEW'

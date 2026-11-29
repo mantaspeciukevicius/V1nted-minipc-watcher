@@ -60,9 +60,18 @@ def clean(value):return re.sub(r'[^\w :.-]','',str(value))[:80]
 
 def scope(status):
     if status.get('search_term'):return 'search:'+clean(status['search_term']).casefold()
-    path=urlsplit(status.get('query','')).path
+    path=urlsplit(status.get('query') or '').path
     ident=re.search(r'/items/(\d+)',path) or re.search(r'-(\d+)\.html$',path)
     return 'detail:'+ident[1] if ident else 'source'
+
+def check_scopes(statuses):
+    failed = {scope(s): s for s in statuses if s['state'] in FAILURES}
+    succeeded = {scope(s) for s in statuses if s['state'] in SUCCESS and s.get('search_term')}
+    succeeded.update('detail:' + str(i).split(':')[-1] for s in statuses for i in s.get('detail_success_ids', []))
+    if not failed and any(s['state'] in SUCCESS for s in statuses):
+        succeeded.add('source')
+    return failed, succeeded - failed.keys()
+
 
 def update_health(c,statuses,cfg=None,at=None):
     """Persist lifecycle state in caller transaction; emit one alert/recovery per episode.
@@ -75,11 +84,9 @@ def update_health(c,statuses,cfg=None,at=None):
         selected=[s for s in statuses if marketplace(s)==market and s['state']!='DISABLED']
         if not selected:continue
         key='failure_watch:'+market;row=c.execute('SELECT value FROM app_settings WHERE key=?',(key,)).fetchone();state=json.loads(row[0]) if row else {'issues':{},'alert_open':False};issues=state['issues']
-        failed={scope(s):s for s in selected if s['state'] in FAILURES}
-        succeeded={'search:'+clean(s['search_term']).casefold() for s in selected if s['state'] in SUCCESS and s.get('search_term')}
-        succeeded.update('detail:'+str(i).split(':')[-1] for s in selected for i in s.get('detail_success_ids',[]))
-        if not failed and any(s['state'] in SUCCESS for s in selected):succeeded.add('source')
-        for name in succeeded-set(failed):issues.pop(name,None)
+        failed, succeeded = check_scopes(selected)
+        for name in succeeded:
+            issues.pop(name, None)
         for name,s in failed.items():
             old=issues.get(name,{})
             issues[name]={'failures':old.get('failures',0)+1,'first_failure':old.get('first_failure',at.isoformat()),'last_failure':at.isoformat(),'state':s['state'],'operator_review':s['state'] in BLOCKED}
