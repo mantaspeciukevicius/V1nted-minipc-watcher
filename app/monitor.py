@@ -12,6 +12,18 @@ import xml.etree.ElementTree as ET
 UTC=timezone.utc
 ROOT=Path(os.getenv('STATE_DIR','/state'))
 def now(): return datetime.now(UTC).isoformat()
+
+
+def utc_instant(value):
+    """Return one sortable representation, including for previously imported offsets."""
+    if value is None:
+        return None
+    stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is None:
+        return None
+    return stamp.astimezone(UTC).isoformat(timespec='microseconds')
+
+
 def envbool(k): return os.getenv(k,'false').lower()=='true'
 def zone(): return ZoneInfo(os.getenv('TIMEZONE','Europe/Vilnius'))
 def slots():
@@ -53,6 +65,7 @@ def db():
     ROOT.mkdir(parents=True,exist_ok=True)
     c=sqlite3.connect(os.getenv('DATABASE_PATH',str(ROOT/'watcher.sqlite')),timeout=30)
     c.row_factory=sqlite3.Row
+    c.create_function('utc_instant', 1, utc_instant, deterministic=True)
     c.execute('PRAGMA journal_mode=WAL'); c.execute('PRAGMA foreign_keys=ON')
     c.executescript('''
     CREATE TABLE IF NOT EXISTS migrations(version INTEGER PRIMARY KEY);
@@ -66,6 +79,7 @@ def db():
     CREATE TABLE IF NOT EXISTS search_runs(id TEXT PRIMARY KEY,started TEXT,completed TEXT,kind TEXT,slot TEXT UNIQUE,outcome TEXT,counts TEXT,sources TEXT,report TEXT);
     CREATE TABLE IF NOT EXISTS source_health(source TEXT PRIMARY KEY,last_attempt TEXT,last_success TEXT,state TEXT,detail TEXT);
     CREATE TABLE IF NOT EXISTS alerts_sent(event_id TEXT PRIMARY KEY,listing_id TEXT,event TEXT,run_id TEXT,delivered_at TEXT);
+    CREATE INDEX IF NOT EXISTS alerts_listing_event ON alerts_sent(listing_id,event);
     CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY REFERENCES search_runs(id),body TEXT,state TEXT,attempts INTEGER DEFAULT 0,next_attempt REAL DEFAULT 0,error TEXT);
     CREATE TABLE IF NOT EXISTS outbox_parts(run_id TEXT,part INTEGER,message_id TEXT,PRIMARY KEY(run_id,part));
     CREATE TABLE IF NOT EXISTS currency_rates(date TEXT,currency TEXT,rate TEXT,source TEXT,PRIMARY KEY(date,currency));
@@ -94,7 +108,7 @@ def eur(c,amount,currency):
     if not row or (datetime.now(UTC).date()-datetime.fromisoformat(row['date']).date()).days>7: return None,None
     return float(a/Decimal(row['rate'])),dict(row)
 
-from cpu_policy import parse as specs, assessment
+from cpu_policy import parse as specs, assessment, minimum_ram
 
 STATES={'AVAILABLE_CONFIRMED','SOLD','RESERVED','PURCHASE_IN_PROGRESS','REMOVED','UNKNOWN','ACCESS_BLOCKED'}
 DEAD={'SOLD','RESERVED','PURCHASE_IN_PROGRESS','REMOVED'}
@@ -122,6 +136,7 @@ def normalize(c,r,source):
     stamp=r.get('observed_at') or now()
     ts=datetime.fromisoformat(stamp)
     if ts.tzinfo is None or ts>datetime.now(UTC)+timedelta(minutes=5): raise ValueError('observed_at must be timezone aware and not future')
+    stamp=utc_instant(stamp)
     manual=source=='manual_import' or (source in {'authorized_browser_detail','skelbiu_detail'} and envbool('ENABLE_AUTHORIZED_DIRECT_CHECKS'))
     trusted=manual and r.get('evidence_source') and r.get('details_confirmed') in (True,'true')
     fresh=(datetime.now(UTC)-ts.astimezone(UTC)).total_seconds()<int(os.getenv('VERIFICATION_TTL_HOURS','24'))*3600
@@ -129,8 +144,12 @@ def normalize(c,r,source):
     if availability not in STATES: raise ValueError('invalid availability state')
     delivery=r.get('delivery','UNKNOWN') if manual else 'UNKNOWN'
     if delivery not in {'UNKNOWN','DIRECT_LT_CONFIRMED','FORWARDER_CONFIRMED','COLLECTION_ONLY','COLLECTION_AVAILABLE','INELIGIBLE'}: raise ValueError('invalid delivery')
-    if not r.get('availability_evidence') or not fresh: availability='UNKNOWN' if availability=='AVAILABLE_CONFIRMED' else availability
-    if not r.get('delivery_evidence') or not fresh: delivery='UNKNOWN' if delivery.endswith('CONFIRMED') else delivery
+    availability_evidence = r.get('availability_evidence') if manual and fresh else None
+    delivery_evidence = r.get('delivery_evidence') if manual and fresh else None
+    if availability == 'AVAILABLE_CONFIRMED' and not availability_evidence:
+        availability = 'UNKNOWN'
+    if delivery.endswith('CONFIRMED') and not delivery_evidence:
+        delivery = 'UNKNOWN'
     if cls=='LIKELY_MATCH_UNVERIFIED' and trusted and fresh: cls='VERIFIED_MATCH'
     if delivery=='INELIGIBLE' or delivery=='COLLECTION_ONLY' and not skelbiu: cls='REJECTED'
     currency=r.get('currency','EUR').upper()
@@ -164,6 +183,12 @@ def normalize(c,r,source):
     result['configuration_flags']=configuration_flags
     result['risks'].extend(configuration_flags)
     result['specs_observed_at']=stamp if trusted else None
+    result.update(
+        availability_evidence=availability_evidence,
+        availability_observed_at=stamp if availability_evidence and availability != 'UNKNOWN' else None,
+        delivery_evidence=delivery_evidence,
+        delivery_observed_at=stamp if delivery_evidence else None,
+    )
     result.update(assessment(cpu,converted,cls))
     if not r.get('seller_country'): result['risks'].append('Seller country unverified')
     result['idle_power_w']=r.get('idle_power_w') if r.get('idle_power_source') else None
@@ -189,10 +214,120 @@ def rank(r):
     p=r.get('cpu_reference',{})
     return (r.get('deal_state')!='WITHIN_CPU_TARGET',r['availability'] in DEAD,not confirmed(r),-(r.get('below_target_eur') or 0),-(p.get('reference_performance_pct') or 0),r.get('idle_power_w') is None,r.get('idle_power_w') or 0,not r['cost_complete'],r['delivered_eur'] if r['delivered_eur'] is not None else float('inf'))
 
+CONFIRMED_DELIVERY = {'DIRECT_LT_CONFIRMED', 'FORWARDER_CONFIRMED'}
+
+
+def evidence_stamp(record, field):
+    # Legacy snapshots lack per-field timestamps. Cards left the detail timestamp intact.
+    return record.get(field + '_observed_at', record.get('specs_observed_at') or record.get('observed_at'))
+
+
+def evidence_fresh(stamp, at):
+    return bool(stamp and -timedelta(minutes=5) <= at - datetime.fromisoformat(stamp)
+                < timedelta(hours=int(os.getenv('VERIFICATION_TTL_HOURS', '24'))))
+
+
+def preserve_checkout(current, previous):
+    if not previous or current['delivery'] != 'UNKNOWN' or current.get('delivery_observed_at'):
+        return
+    old_stamp = evidence_stamp(previous, 'delivery')
+    at = datetime.fromisoformat(current['observed_at'])
+    if not evidence_fresh(old_stamp, at):
+        return
+    if previous['delivery'] not in CONFIRMED_DELIVERY:
+        if previous.get('delivery_evidence') and previous['delivery'] == 'UNKNOWN':
+            current.update(delivery_observed_at=old_stamp, delivery_evidence=previous['delivery_evidence'])
+        return
+    current.update(delivery=previous['delivery'], delivery_observed_at=old_stamp,
+                   delivery_evidence=previous.get('delivery_evidence'))
+
+    # Delivery remains possible after a price change, but old checkout charges
+    # only apply to the same asking amount and currency.
+    old_price, new_price = previous.get('price'), current.get('price')
+    same_asking = (old_price is not None and new_price is not None
+                   and current['currency'] == previous['currency'] and Decimal(old_price) == Decimal(new_price))
+    costs = {part['name']: part for part in current['costs']}
+    if same_asking:
+        for part in previous.get('costs', []):
+            name = part['name']
+            existing = costs.get(name, {})
+            if (part.get('status') == 'confirmed' and part.get('eur') is not None and not part.get('lower_bound')
+                    and evidence_fresh(part.get('timestamp'), at)
+                    and (existing.get('status') != 'confirmed' or existing.get('eur') is None)):
+                costs[name] = part
+    if current['delivery'] == 'FORWARDER_CONFIRMED':
+        for name in ('forwarding', 'local_delivery'):
+            costs.setdefault(name, {'name': name, 'amount': None, 'eur': None, 'status': 'UNKNOWN'})
+    if same_asking or current['delivery'] == 'FORWARDER_CONFIRMED':
+        current['costs'] = list(costs.values())
+        asking = current.get('asking_eur')
+        current['cost_complete'] = asking is not None and all(
+            part.get('eur') is not None and not part.get('lower_bound') for part in current['costs'])
+        current['delivered_eur'] = (round(asking + sum(part.get('eur') or 0 for part in current['costs']), 2)
+                                    if asking is not None else None)
+        if current['cost_complete']:
+            current['risks'] = [risk for risk in current['risks']
+                                if risk != 'Delivered total incomplete: unknown charges are not zero']
+
+
 def confirmed(r,at=None):
-    fresh=((at or datetime.now(UTC))-datetime.fromisoformat(r.get('specs_observed_at') or r['observed_at'])).total_seconds()<int(os.getenv('VERIFICATION_TTL_HOURS','24'))*3600
-    current_policy=assessment(r.get('cpu'),r.get('asking_eur'),r['classification'])
-    return in_buyer_scope(r) and fresh and r['classification']=='VERIFIED_MATCH' and r['availability']=='AVAILABLE_CONFIRMED' and current_policy['deal_state']=='WITHIN_CPU_TARGET' and r['delivery'] in {'DIRECT_LT_CONFIRMED','FORWARDER_CONFIRMED'}
+    at = at or datetime.now(UTC)
+    current_policy = assessment(r.get('cpu'), r.get('asking_eur'), r['classification'])
+    return (in_buyer_scope(r) and (r.get('ram_gb') or 0) >= minimum_ram()
+            and r['classification'] == 'VERIFIED_MATCH'
+            and evidence_fresh(r.get('specs_observed_at') or r['observed_at'], at)
+            and r['availability'] == 'AVAILABLE_CONFIRMED'
+            and evidence_fresh(evidence_stamp(r, 'availability'), at)
+            and r['delivery'] in CONFIRMED_DELIVERY
+            and evidence_fresh(evidence_stamp(r, 'delivery'), at)
+            and current_policy['deal_state'] == 'WITHIN_CPU_TARGET')
+
+def merge_card(card, detail):
+    merged = dict(detail)
+    keys = ('price', 'currency', 'asking_eur', 'fx', 'observed_at', 'source', 'price_basis')
+    merged.update({key: card[key] for key in keys})
+    flags = card.get('configuration_flags', [])
+    conflict = any(card.get(key) is not None and detail.get(key) is not None and card[key] != detail[key]
+                   for key in ('cpu', 'ram_gb'))
+    merged['latest_card'] = {key: card.get(key) for key in ('title', 'cpu', 'ram_gb', 'observed_at', 'evidence_source')}
+    merged['configuration_flags'] = list(dict.fromkeys(
+        detail.get('configuration_flags', []) + flags + (['CARD_SPECIFICATION_CONFLICT'] if conflict else [])))
+    if card['classification'] == 'REJECTED':
+        merged['classification'] = 'REJECTED'
+    elif conflict or set(flags) & {'RAM_NOT_INSTALLED', 'OPTIONAL_CONFIGURATION', 'STORAGE_MISSING',
+                                  'POWER_ADAPTER_MISSING', 'MULTIPLE_CONFIGURATION_PRICES'}:
+        merged['classification'] = 'NEEDS_MANUAL_REVIEW'
+        issue = 'Search card changes configuration claims; detail verification required'
+        merged['risks'] = list(dict.fromkeys(detail.get('risks', []) + [issue]))
+    at = datetime.fromisoformat(card['observed_at'])
+    merged['specs_observed_at'] = detail.get('specs_observed_at') or detail['observed_at']
+    if merged['classification'] == 'VERIFIED_MATCH' and not evidence_fresh(merged['specs_observed_at'], at):
+        merged['classification'] = 'LIKELY_MATCH_UNVERIFIED'
+    merged['availability_observed_at'] = evidence_stamp(detail, 'availability')
+    if merged['availability'] == 'AVAILABLE_CONFIRMED' and not evidence_fresh(merged['availability_observed_at'], at):
+        merged.update(availability='UNKNOWN', availability_observed_at=None, availability_evidence=None)
+    merged.update(assessment(merged.get('cpu'), merged.get('asking_eur'), merged['classification']))
+    # Cards refresh the asking price. Only fresh matching checkout evidence can add costs.
+    for key in ('delivery', 'delivery_observed_at', 'delivery_evidence', 'costs',
+                'cost_complete', 'delivered_eur', 'tier'):
+        if key in card:
+            merged[key] = card[key]
+    preserve_checkout(merged, detail)
+    return merged
+
+
+def previously_confirmed(c, listing_id):
+    # A previous price or availability alert may already have shown a fully verified listing.
+    rows = c.execute(
+        "SELECT body FROM listing_observations WHERE listing_id=? AND json_extract(body, '$.classification')='VERIFIED_MATCH'",
+        (listing_id,),
+    )
+    for row in rows:
+        record = json.loads(row[0])
+        if confirmed(record, at=datetime.fromisoformat(record['observed_at'])):
+            return True
+    return False
+
 
 def observe(c,r,run_id):
     old=c.execute('SELECT * FROM listings WHERE id=?',(r['id'],)).fetchone()
@@ -200,31 +335,19 @@ def observe(c,r,run_id):
     if prev:
         from detail_policy import with_history
         prev=with_history(c,prev)
-    if prev and prev.get('details_confirmed') and r['source'] in {'authorized_browser_card','skelbiu_card'}:
-        stamp=r['observed_at']; price_fields={k:r[k] for k in ('price','currency','asking_eur','fx','observed_at','source','price_basis')}
-        merged=dict(prev);merged.update(price_fields)
-        conflict=any(r.get(k) is not None and prev.get(k) is not None and r[k]!=prev[k] for k in ('cpu','ram_gb'))
-        card_flags=r.get('configuration_flags',[])
-        merged['latest_card']={k:r.get(k) for k in ('title','cpu','ram_gb','observed_at','evidence_source')}
-        merged['configuration_flags']=list(dict.fromkeys(prev.get('configuration_flags',[])+card_flags+(['CARD_SPECIFICATION_CONFLICT'] if conflict else [])))
-        if r['classification']=='REJECTED': merged['classification']='REJECTED'
-        elif conflict or set(card_flags)&{'RAM_NOT_INSTALLED','OPTIONAL_CONFIGURATION','STORAGE_MISSING','POWER_ADAPTER_MISSING'}:
-            merged['classification']='NEEDS_MANUAL_REVIEW'
-            merged['risks']=list(prev.get('risks',[]))+['Search card changes configuration claims; detail verification required']
-        merged['specs_observed_at']=prev.get('specs_observed_at') or prev['observed_at']
-        if (datetime.fromisoformat(stamp)-datetime.fromisoformat(merged['specs_observed_at'])).total_seconds()>int(os.getenv('VERIFICATION_TTL_HOURS','24'))*3600:
-            if merged['classification']=='VERIFIED_MATCH': merged['classification']='LIKELY_MATCH_UNVERIFIED'
-            if merged['availability']=='AVAILABLE_CONFIRMED': merged['availability']='UNKNOWN'
-        merged.update(assessment(merged.get('cpu'),merged.get('asking_eur'),merged['classification']))
-        # Price cards do not carry complete delivered-cost evidence.
-        merged['costs']=[dict(part,amount=None,eur=None,status='UNKNOWN') for part in prev.get('costs',[])]
-        merged['cost_complete']=False;merged['delivered_eur']=merged['asking_eur'];merged['tier']=None
-        r.clear();r.update(merged)
-    if prev and datetime.fromisoformat(r['observed_at'])<datetime.fromisoformat(prev['observed_at']): return 'NO_CHANGE',None
+    if prev and datetime.fromisoformat(r['observed_at']) < datetime.fromisoformat(prev['observed_at']):
+        return 'NO_CHANGE', None
+    if (prev and prev.get('details_confirmed') and r['source'] in {'authorized_browser_card', 'skelbiu_card'}
+            and not r.get('details_confirmed')):
+        merged = merge_card(r, prev)
+        r.clear()
+        r.update(merged)
+    preserve_checkout(r, prev)
     # Search cards/unknown status cannot revive a confirmed sold/reserved listing.
     if prev and prev['availability'] in DEAD and r['availability']=='UNKNOWN':
-        r['availability']=prev['availability']
-    history=[dict(x) for x in c.execute('SELECT amount,currency,eur,observed_at FROM price_history WHERE listing_id=? ORDER BY observed_at,id',(r['id'],))]
+        r.update(availability=prev['availability'], availability_evidence=prev.get('availability_evidence'),
+                 availability_observed_at=evidence_stamp(prev, 'availability'))
+    history=[dict(x) for x in c.execute('SELECT amount,currency,eur,observed_at FROM price_history WHERE listing_id=? ORDER BY utc_instant(observed_at),id',(r['id'],))]
     comparable=[x for x in history if x['currency']==r['currency']]
     r['original_asking_price']=comparable[0]['amount'] if comparable else r['price']
     prices=[Decimal(x['amount']) for x in comparable]+([Decimal(r['price'])] if r['price'] is not None else [])
@@ -248,27 +371,37 @@ def observe(c,r,run_id):
     elif prev and prev.get('last_price_decrease'): r['last_price_decrease']=prev['last_price_decrease']
     body=json.dumps(r,sort_keys=True); digest=hashlib.sha256(body.encode()).hexdigest()
     if c.execute('SELECT 1 FROM listing_observations WHERE digest=?',(digest,)).fetchone(): return 'NO_CHANGE',None
-    event='NO_CHANGE'
-    if not prev: event='NEW_VERIFIED_MATCH' if confirmed(r) else 'NEW_UNVERIFIED_CANDIDATE'
-    elif confirmed(r) and not confirmed(prev): event='NEW_VERIFIED_MATCH'
-    elif r.get('deal_state') in {'WITHIN_CPU_TARGET','NEGOTIATION_CANDIDATE'} and prev['classification'] in {'NEEDS_MANUAL_REVIEW','REJECTED'} and r['classification'] in {'VERIFIED_MATCH','LIKELY_MATCH_UNVERIFIED'}: event='NEW_UNVERIFIED_CANDIDATE'
-    elif price_decreased:
-        event='DISPLAY_PRICE_DECREASE_UNVERIFIED' if price_basis(r)=='MARKET_DISPLAY' else 'PRICE_DROP'
-    elif comparable_now and Decimal(r['price']) > Decimal(previous_price['price']):
-        event='PRICE_INCREASE'
-    if price_decreased and previous_price.get('deal_state') in {'ABOVE_CPU_TARGET','ABOVE_HARD_LIMIT'} and r.get('deal_state')=='WITHIN_CPU_TARGET':
-        event='CROSSED_CPU_TARGET'
-    if prev and prev['availability'] in DEAD and confirmed(r): event='RETURNED_TO_AVAILABLE'
+    eligible = (
+        r.get('deal_state') in {'WITHIN_CPU_TARGET', 'NEGOTIATION_CANDIDATE'}
+        and in_buyer_scope(r) and r['classification'] != 'REJECTED' and r['availability'] not in DEAD
+    )
+    event = 'NO_CHANGE'
+    if eligible:
+        if prev and prev['availability'] in DEAD and r['availability'] == 'AVAILABLE_CONFIRMED':
+            event = 'RETURNED_TO_AVAILABLE'
+        elif price_decreased:
+            if previous_price.get('deal_state') in {'ABOVE_CPU_TARGET', 'ABOVE_HARD_LIMIT'} and r['deal_state'] == 'WITHIN_CPU_TARGET':
+                event = 'CROSSED_CPU_TARGET'
+            else:
+                event = 'DISPLAY_PRICE_DECREASE_UNVERIFIED' if price_basis(r) == 'MARKET_DISPLAY' else 'PRICE_DROP'
+        else:
+            prior_alerts = {row[0] for row in c.execute('SELECT DISTINCT event FROM alerts_sent WHERE listing_id=?', (r['id'],))}
+            if (
+                'NEW_VERIFIED_MATCH' not in prior_alerts and confirmed(r)
+                and (not prior_alerts or not previously_confirmed(c, r['id']))
+            ):
+                event = 'NEW_VERIFIED_MATCH'
+            elif not prior_alerts:
+                event = 'NEW_UNVERIFIED_CANDIDATE'
     c.execute('INSERT INTO listings VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen,current_json=excluded.current_json',(r['id'],r['url'],r['observed_at'],r['observed_at'],body))
     c.execute('INSERT INTO listing_observations(listing_id,observed_at,source,digest,body) VALUES(?,?,?,?,?)',(r['id'],r['observed_at'],r['source'],digest,body))
     if r['price'] is not None: c.execute('INSERT INTO price_history(listing_id,observed_at,amount,currency,eur,source) VALUES(?,?,?,?,?,?)',(r['id'],r['observed_at'],r['price'],r['currency'],r['asking_eur'],r['source']))
     if not prev or prev['availability']!=r['availability']: c.execute('INSERT INTO availability_history(listing_id,observed_at,state) VALUES(?,?,?)',(r['id'],r['observed_at'],r['availability']))
     c.execute('INSERT INTO shipping_estimates VALUES(?,?,?)',(r['id'],r['observed_at'],json.dumps(r['costs'])))
-    eid=hashlib.sha256((r['id']+digest+event).encode()).hexdigest()
-    eligible=event!='PRICE_INCREASE' and r.get('deal_state','WITHIN_CPU_TARGET') in {'WITHIN_CPU_TARGET','NEGOTIATION_CANDIDATE'} and in_buyer_scope(r) and r['classification']!='REJECTED' and r['availability'] not in DEAD
-    if event!='NO_CHANGE' and eligible:
+    if event != 'NO_CHANGE':
+        eid=hashlib.sha256((r['id']+digest+event).encode()).hexdigest()
         c.execute('INSERT OR IGNORE INTO alerts_sent VALUES(?,?,?,?,NULL)',(eid,r['id'],event,run_id))
-        return event, previous_price if event in {'PRICE_DROP','DISPLAY_PRICE_DECREASE_UNVERIFIED','CROSSED_CPU_TARGET'} else prev
+        return event, previous_price if price_decreased else prev
     return 'NO_CHANGE',prev
 
 def load_file(p):
@@ -392,15 +525,20 @@ def report(run_id,kind,statuses,records,events):
     lines += ['Telegram: '+('configured; delivery tracked in outbox' if envbool('ENABLE_TELEGRAM') and os.getenv('TELEGRAM_BOT_TOKEN') and os.getenv('TELEGRAM_CHAT_ID') else 'UNAVAILABLE — report retained pending configuration'),f'Next scheduled: {next_run().isoformat()}']
     return '\n'.join(lines),counts,outcome
 
-def flush(c):
+def flush(c, *, part_limit=4):
     with (ROOT/'outbox.lock').open('a') as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: return
-        _flush(c)
+        _flush(c, part_limit=part_limit)
 
-def _flush(c):
+def _flush(c, *, part_limit=4):
     if not (envbool('ENABLE_TELEGRAM') and os.getenv('TELEGRAM_BOT_TOKEN') and os.getenv('TELEGRAM_CHAT_ID')): return
-    for row in c.execute("SELECT * FROM outbox WHERE state='PENDING' AND attempts<5 AND next_attempt<=?",(time.time(),)).fetchall():
+    parts_attempted = 0
+    due = c.execute(
+        "SELECT * FROM outbox WHERE state='PENDING' AND attempts<5 AND next_attempt<=? ORDER BY rowid LIMIT ?",
+        (time.time(), -1 if part_limit is None else part_limit),
+    ).fetchall()
+    for row in due:
         try:
             # Stable plain-text chunks; Telegram supports clickable raw URLs. Persist each confirmed part.
             metadata=c.execute('SELECT counts FROM search_runs WHERE id=?',(row['id'],)).fetchone()
@@ -409,6 +547,9 @@ def _flush(c):
             chunks=message_chunks(row['body']) if modern else [row['body'][i:i+3500] for i in range(0,len(row['body']),3500)]
             for i,chunk in enumerate(chunks):
                 if c.execute('SELECT 1 FROM outbox_parts WHERE run_id=? AND part=?',(row['id'],i)).fetchone(): continue
+                if part_limit is not None and parts_attempted >= part_limit:
+                    return
+                parts_attempted += 1
                 payload=json.dumps({'chat_id':os.environ['TELEGRAM_CHAT_ID'],'text':html.escape(chunk),'parse_mode':'HTML','link_preview_options':{'is_disabled':True}}).encode()
                 url='https://api.telegram.org/bot'+os.environ['TELEGRAM_BOT_TOKEN']+'/sendMessage'
                 with urlopen(Request(url,data=payload,headers={'Content-Type':'application/json'}),timeout=20) as response: result=json.load(response)
@@ -443,15 +584,27 @@ def check(kind='manual',slot=None):
         except Exception as e:
             records,files=[],[]
             statuses=[{'source':'source_pipeline','state':'SEARCH_PROVIDER_FAILURE','error':type(e).__name__}]
-        # A search index is a lead, so live cards, details and manual imports take precedence.
+        # Prefer direct evidence over an index, then order direct evidence by
+        # observation time. Source strength breaks ties.
         evidence_order = {'brave_index': 0, 'authorized_browser_card': 1, 'skelbiu_card': 1,
                           'authorized_browser_detail': 2, 'skelbiu_detail': 2, 'manual_import': 3}
+
+        def observation_order(record):
+            source = record['source']
+            return (source != 'brave_index', utc_instant(record['observed_at']), evidence_order.get(source, 0))
+
         unique = {}
-        for r in records:
-            previous = unique.get(r['id'])
-            if (previous is None or r['source'] == 'manual_import'
-                    or evidence_order.get(r['source'], 0) > evidence_order.get(previous['source'], 0)):
-                unique[r['id']] = r
+        for record in records:
+            previous = unique.get(record['id'])
+            if previous is not None:
+                if observation_order(previous) > observation_order(record):
+                    record, previous = previous, record
+                if (record['source'] in {'authorized_browser_card', 'skelbiu_card'}
+                        and previous.get('details_confirmed') and not record.get('details_confirmed')):
+                    record = merge_card(record, previous)
+                else:
+                    preserve_checkout(record, previous)
+            unique[record['id']] = record
         records = list(unique.values())
         events = []
         known_ids = {row[0] for row in c.execute('SELECT id FROM listings')}
@@ -499,11 +652,14 @@ def daily_summary(c,slot,preview=False):
     runs=c.execute("SELECT * FROM search_runs WHERE kind IN ('manual','scheduled','recovery') AND completed>=? AND completed<? ORDER BY completed",(start.isoformat(),end.isoformat())).fetchall()
     run_ids={r['id'] for r in runs}
     alerts=[dict(r) for r in c.execute('SELECT * FROM alerts_sent') if r['run_id'] in run_ids]
-    new_ids={r['listing_id'] for r in alerts if r['event'] in {'NEW_VERIFIED_MATCH','NEW_UNVERIFIED_CANDIDATE'}}
-    drops=sum(r['event']=='PRICE_DROP' for r in alerts)
-    display_drops=sum(r['event']=='DISPLAY_PRICE_DECREASE_UNVERIFIED' for r in alerts)
     # Snapshot at the window boundary, so a late summary/preview cannot count later evidence.
-    matches=[json.loads(r[0]) for r in c.execute("SELECT body FROM (SELECT body,ROW_NUMBER() OVER(PARTITION BY listing_id ORDER BY observed_at DESC,id DESC) AS position FROM listing_observations WHERE observed_at<?) WHERE position=1",(end.isoformat(),))]
+    matches=[json.loads(r[0]) for r in c.execute(
+        """SELECT body FROM (
+            SELECT body, ROW_NUMBER() OVER (
+                PARTITION BY listing_id ORDER BY utc_instant(observed_at) DESC, id DESC
+            ) AS position
+            FROM listing_observations WHERE utc_instant(observed_at) < ?
+        ) WHERE position=1""", (utc_instant(end.isoformat()),))]
     matches=[r for r in matches if (os.getenv('CHECK_SOURCE','all')=='all' or r['id'].startswith(os.environ['CHECK_SOURCE']+':')) and in_buyer_scope(r) and r['classification']!='REJECTED' and r['availability'] not in DEAD]
     matches.sort(key=rank)
     sources=json.loads(runs[-1]['sources'] or '[]') if runs else []
@@ -622,10 +778,15 @@ def main():
             os.environ['DATABASE_PATH']=str(ROOT/'dryrun.sqlite'); os.environ['ENABLE_TELEGRAM']='false'; os.environ['BRAVE_STORAGE_LICENSE_CONFIRMED']='false'; os.environ['ENABLE_AUTHORIZED_DIRECT_CHECKS']='false'
             check('dry-run')
         return
+    if args.command == 'daemon':
+        daemon()
+        return
+    if args.command == 'check':
+        if check().get('state') == 'BUSY':
+            p.exit(2, 'Watcher check is busy. Another scheduled or manual check holds the execution lock.\n')
+        return
     c=db()
-    if args.command=='daemon': daemon()
-    elif args.command=='check': check()
-    elif args.command=='status': print(json.dumps(status(c),indent=2))
+    if args.command=='status': print(json.dumps(status(c),indent=2))
     elif args.command=='matches':
         matches=[json.loads(r[0]) for r in c.execute('SELECT current_json FROM listings')]
         matches=[r for r in matches if (os.getenv('CHECK_SOURCE','all')=='all' or r['id'].startswith(os.environ['CHECK_SOURCE']+':')) and in_buyer_scope(r) and r['classification']!='REJECTED' and r['availability'] not in DEAD]
@@ -641,7 +802,7 @@ def main():
         print(json.dumps(statistics(c,args.source),indent=2))
     elif args.command=='reports':
         for row in c.execute('SELECT report FROM search_runs ORDER BY started DESC LIMIT 5'): print(row[0]+'\n')
-    elif args.command=='history': print(json.dumps([dict(r) for r in c.execute('SELECT * FROM price_history WHERE listing_id=? ORDER BY observed_at',(args.id,))],indent=2))
+    elif args.command=='history': print(json.dumps([dict(r) for r in c.execute('SELECT * FROM price_history WHERE listing_id=? ORDER BY utc_instant(observed_at),id',(args.id,))],indent=2))
     elif args.command=='verification-template':
         from enhancements import verification_template
         row=c.execute('SELECT current_json FROM listings WHERE id=?',(args.id,)).fetchone()
@@ -653,7 +814,7 @@ def main():
     elif args.command=='backup': print(backup(c))
     elif args.command=='rates': rates_refresh(c)
     elif args.command=='retry':
-        c.execute("UPDATE outbox SET attempts=0,next_attempt=0 WHERE state='PENDING'"); c.commit(); flush(c)
+        c.execute("UPDATE outbox SET attempts=0,next_attempt=0 WHERE state='PENDING'"); c.commit(); flush(c, part_limit=None)
     elif args.command=='disable': (ROOT/'disabled').touch()
     elif args.command=='browser-resume':
         if args.source in {'all','vinted'}: (ROOT/'browser-access-paused.json').unlink(missing_ok=True)

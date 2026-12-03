@@ -5,7 +5,7 @@ from unittest.mock import patch
 from enhancements import next_page,fee_evidence,cleanup,verification_template
 class EnhancementsTests(unittest.TestCase):
  def test_visible_next_same_site(self):
-  self.assertEqual(next_page([dict(href='/catalog?page=2',label='2')],'https://www.vinted.lt/catalog?q=N100'),'https://www.vinted.lt/catalog?page=2')
+  self.assertEqual(next_page([dict(href='/catalog?q=N100&page=2',label='2')],'https://www.vinted.lt/catalog?q=N100'),'https://www.vinted.lt/catalog?q=N100&page=2')
  def test_no_external_links(self):
   self.assertIsNone(next_page([dict(href='https://bad.test/catalog?page=2',label='2')],'https://www.vinted.lt/catalog'))
  def test_no_item_links(self):

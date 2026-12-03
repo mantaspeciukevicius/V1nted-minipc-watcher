@@ -6,6 +6,7 @@ import json
 import subprocess
 import select
 from contextlib import contextmanager
+from decimal import Decimal
 import os
 import re
 import time
@@ -14,23 +15,46 @@ from pathlib import Path
 from urllib.parse import unquote, urlencode, urlsplit
 
 MARKETS=('lt','pl','fi','ee','de','fr','nl','lv','it','es','cz')
-BLOCK_TEXT=re.compile(r'verify (?:that )?you are human|checking your browser|access denied|unusual (?:traffic|activity)|captcha|patvirtinkite.{0,30}(?:žmogus|robot)|too many requests|request (?:was )?blocked|you have been blocked',re.I)
+BLOCK_TEXT = re.compile(
+    r'verify (?:that )?you are human|checking your browser|access denied|unusual (?:traffic|activity)'
+    r'|(?:complete|solve|enter) (?:the |this )?captcha|^captcha[ \t]*$'
+    r'|patvirtinkite.{0,30}(?:žmogus|robot)|too many requests|request (?:was )?blocked|you have been blocked',
+    re.I | re.M,
+)
 
-def access_problem(status,text,url):
-    if status==429: return 'RATE_LIMIT'
-    if status in (401,403): return 'ACCESS_BLOCKED'
-    if status and status>=500: return 'SEARCH_PROVIDER_FAILURE'
-    if status and status>=400: return 'SOURCE_UNAVAILABLE'
-    if BLOCK_TEXT.search(text): return 'ACCESS_BLOCKED'
-    if re.search(r'/(?:login|member/signup|auth)(?:[/?]|$)',url): return 'LOGIN_REQUIRED'
+
+def access_problem(status, text, url):
+    if status == 429:
+        return 'RATE_LIMIT'
+    if status in (401, 403) or BLOCK_TEXT.search(text):
+        return 'ACCESS_BLOCKED'
+    if re.search(r'/(?:login|member/signup|auth)(?:/|$)', urlsplit(url).path):
+        return 'LOGIN_REQUIRED'
+    if status and status >= 500:
+        return 'SEARCH_PROVIDER_FAILURE'
+    if status and status >= 400:
+        return 'SOURCE_UNAVAILABLE'
     return None
+
+
+def same_vinted_item(requested, rendered):
+    requested_url, rendered_url = urlsplit(requested), urlsplit(rendered)
+    requested_host = (requested_url.hostname or '').removeprefix('www.')
+    rendered_host = (rendered_url.hostname or '').removeprefix('www.')
+    if rendered_url.scheme != 'https' or rendered_host != requested_host:
+        return False
+    item_path = re.compile(r'/items/(\d+)(?:-|/|$)')
+    requested_item = item_path.match(requested_url.path)
+    rendered_item = item_path.match(rendered_url.path)
+    return bool(requested_item and rendered_item and requested_item[1] == rendered_item[1])
+
 
 def missing_listing(status,text,url):
     """Only explicit missing-item HTTP responses retire a listing, never searches or blocks."""
     u=urlsplit(url)
     return (status in {404,410} and u.hostname in {'vinted.lt','www.vinted.lt'}
             and bool(re.match(r'/items/\d+(?:-|/|$)',u.path))
-            and not BLOCK_TEXT.search(text)
+            and not (BLOCK_TEXT.search(text) or re.search(r'\bcaptcha\b', text, re.I))
             and bool(re.search(r'page not found|puslapis nerastas|skelbimas pašalintas|item (?:not found|removed)|listing (?:not found|removed)',text,re.I)))
 
 def removed_record(record,text):
@@ -41,17 +65,38 @@ def removed_record(record,text):
                   specs_observed_at=record.get('specs_observed_at') or record.get('observed_at'))
     return result
 
+PRICE_SPACE = r'[ \t\u00a0\u202f]'
+PRICE_CURRENCIES = {'€':'EUR','eur':'EUR','pln':'PLN','zł':'PLN','czk':'CZK','kč':'CZK'}
+PRICE_CURRENCY = '(?:' + '|'.join(PRICE_CURRENCIES) + ')'
+PRICE_TOKEN = rf'(?:[-+−]{PRICE_SPACE}*)?[0-9][0-9., \t\u00a0\u202f]*'
+PRICE_PAIR = re.compile(
+    rf'(?<![\w.,+−-])(?P<sign>[-+−]?){PRICE_SPACE}*(?P<prefix>{PRICE_CURRENCY}){PRICE_SPACE}*(?P<after>{PRICE_TOKEN})(?![\w.,])'
+    rf'|(?<![\w.,+−-])(?P<before>{PRICE_TOKEN})(?P<suffix>{PRICE_CURRENCY})(?!\w)',
+    re.I,
+)
+
+
 def price_from_text(text):
-    """Read only explicit currency-bearing amounts; ambiguous card totals stay unknown."""
-    pattern=r'(?:(€|EUR|PLN|zł|CZK|Kč)\s*(\d[\d\s\u00a0]*(?:[.,]\d{1,2})?)|(\d[\d\s\u00a0]*(?:[.,]\d{1,2})?)\s*(€|EUR|PLN|zł|CZK|Kč))'
-    hits=[]
-    for m in re.finditer(pattern,text,re.I):
-        symbol=m[1] or m[4]; number=m[2] or m[3]
-        value=re.sub(r'\s','',number).replace(',','.')
-        currency={'€':'EUR','eur':'EUR','pln':'PLN','zł':'PLN','czk':'CZK','kč':'CZK'}[symbol.lower()]
-        hits.append((value,currency))
-    distinct=list(dict.fromkeys(hits))
-    return distinct[0] if len(distinct)==1 else (None,None)
+    """Read one complete currency amount without joining numbers across lines."""
+    hits = {}
+    for match in PRICE_PAIR.finditer(text):
+        amount = (match['after'] or match['before']).strip()
+        if match['sign'] or amount.startswith(('-', '+', '−')):
+            return None, None
+        if re.fullmatch(r'[0-9]+(?:[.,][0-9]{1,2})?', amount):
+            value = amount.replace(',', '.')
+        elif re.fullmatch(rf'[0-9]{{1,3}}(?:{PRICE_SPACE}+[0-9]{{3}})+(?:[.,][0-9]{{1,2}})?', amount):
+            value = re.sub(PRICE_SPACE, '', amount).replace(',', '.')
+        elif re.fullmatch(r'[0-9]{1,3}(?:,[0-9]{3})+\.[0-9]{1,2}|[0-9]{1,3}(?:,[0-9]{3}){2,}', amount):
+            value = amount.replace(',', '')
+        elif re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]{1,2}|[0-9]{1,3}(?:\.[0-9]{3}){2,}', amount):
+            value = amount.replace('.', '').replace(',', '.')
+        else:
+            return None, None
+        currency = PRICE_CURRENCIES[(match['prefix'] or match['suffix']).lower()]
+        hits.setdefault((Decimal(value), currency), (value, currency))
+    return next(iter(hits.values())) if len(hits) == 1 else (None, None)
+
 
 def candidate_hint(title):
     t=title.lower()
@@ -88,6 +133,27 @@ def availability(text,buy_enabled=False):
     for pattern,state in [(r'^(?:(?:item|artikel|articolo|artículo|article|przedmiot|prekė)\s+)?(sold|parduota|sprzedane|verkauft|vendu|venduto|vendido|verkocht|prodáno)(?:\s+(?:item|artikel|articolo|artículo|article))?[.!]?$', 'SOLD'),(r'^(reserved|rezervuota|zarezerwowane|reserviert|réservé|gereserveerd|riservato|reservado|rezervováno)[.!]?$', 'RESERVED'),(r'^(purchase in progress|pirkimas vykdomas)$','PURCHASE_IN_PROGRESS')]:
         if any(re.match(pattern,line.strip(),re.I) for line in text.splitlines()): return state
     return 'AVAILABLE_CONFIRMED' if buy_enabled else 'UNKNOWN'
+
+RELATED_ITEMS = re.compile(r"(?im)^(?:Member.s items|Similar items|Nario prekės|Panašios prekės)\s*$")
+BUY_BUTTON = re.compile(r'^(Buy now|Pirkti|Kup teraz|Acheter|Kaufen|Comprar|Acquista|Kopen|Koupit)$', re.I)
+
+
+def listing_context(text, title):
+    """Exclude the member's other listings and recommendations."""
+    heading = re.search(rf'(?m)^\s*{re.escape(title)}\s*$', text) if title else None
+    if not heading:
+        return ''
+    boundary = RELATED_ITEMS.search(text, heading.end())
+    return text[:boundary.start()] if boundary else text
+
+
+def listing_availability(text, title, description, buy_enabled):
+    context = listing_context(text, title)
+    if description:
+        context = context.replace(description, '', 1)
+    buy_is_in_listing = buy_enabled and any(BUY_BUTTON.fullmatch(line.strip()) for line in context.splitlines())
+    return availability(context, buy_is_in_listing)
+
 
 def empty_search(text):
     return bool(re.search(r'no (?:items|results) found|nerasta (?:prekių|rezultatų)|prekių nerasta|nieko neradome|brak wyników|nie znaleziono',text,re.I))
@@ -159,8 +225,10 @@ def collect(root,normalize,c,config_dir=Path('/config')):
             http_problem=access_problem(response.status if response else None,'',page.url)
             if response and response.status in {404,410}:
                 missing_text=page.locator('body').inner_text(timeout=remaining_ms(deadline,10000))
-                if missing_listing(response.status,missing_text,page.url):
+                http_problem = access_problem(response.status, missing_text, page.url)
+                if http_problem not in BLOCKED and same_vinted_item(url, page.url) and missing_listing(response.status,missing_text,page.url):
                     return {'problem':None,'text':missing_text,'listing_missing':True}
+                return {'problem':http_problem, 'text':missing_text}
             if http_problem in {'ACCESS_BLOCKED','RATE_LIMIT','LOGIN_REQUIRED','SOURCE_UNAVAILABLE'}:return {'problem':http_problem,'text':'HTTP access restriction or unavailable response; no listing evidence inferred'}
             if deadline-time.monotonic()<2.5:raise RunBudgetExceeded('Browser run time budget exhausted')
             page.wait_for_timeout(2500)
@@ -180,11 +248,16 @@ def collect(root,normalize,c,config_dir=Path('/config')):
             return None
         return text
     def read_detail(page,raw,record,text):
-        h1=page.locator('h1'); title=h1.first.inner_text() if h1.count() else raw['title']
+        h1 = page.locator('h1')
+        title = h1.first.inner_text().strip() if h1.count() else ''
+        if not title or not listing_context(text, title):
+            statuses.append(dict(source='authorized_browser', state='PARSING_FAILURE', query=raw['url'], error='Listing title missing from rendered details'))
+            return None
         description=''
         for selector in ('[class*="item-description__text"]','[class*="item-description"]','[data-testid="item-description"]','[data-testid="item-description-text"]','[itemprop="description"]'):
             loc=page.locator(selector)
             if loc.count(): description=loc.first.inner_text(); break
+        rendered_description = description
         if not description: description=listing_section(text,title)
         price,currency=None,None
         for selector in ('[data-testid="item-price"]','[data-testid="item-price-text"]','[itemprop="price"]'):
@@ -192,13 +265,19 @@ def collect(root,normalize,c,config_dir=Path('/config')):
             if loc.count(): price,currency=price_from_text(loc.first.inner_text())
             if price is not None: break
         # Do not read the whole page as specs or price: related products can contaminate it.
-        buy=page.get_by_role('button',name=re.compile(r'^(Buy now|Pirkti|Kup teraz|Acheter|Kaufen|Comprar|Acquista|Kopen|Koupit)$',re.I))
-        buy_enabled=any(buy.nth(i).is_visible() and buy.nth(i).is_enabled() for i in range(buy.count()))
-        state=availability(text,buy_enabled)
-        raw.update(title=title,description=description,availability=state,availability_evidence='Rendered enabled purchase button' if buy_enabled else 'Rendered explicit state label',details_confirmed=True,evidence_source=raw['url']+' (rendered listing details)')
+        buy = page.get_by_role('button', name=BUY_BUTTON)
+        buy_enabled = any(buy.nth(i).is_visible() and buy.nth(i).is_enabled() for i in range(buy.count()))
+        state = listing_availability(text, title, rendered_description, buy_enabled)
+        state_evidence = None
+        if state == 'AVAILABLE_CONFIRMED':
+            state_evidence = 'Rendered enabled purchase button'
+        elif state != 'UNKNOWN':
+            state_evidence = 'Rendered explicit listing state label'
+        raw.update(title=title, description=description, availability=state, availability_evidence=state_evidence,
+                   details_confirmed=True, evidence_source=raw['url']+' (rendered listing details)')
         if price is not None: raw.update(price=price,currency=currency)
         from enhancements import fee_evidence
-        costs,notes=fee_evidence(listing_section(text,title)+'\n'+text.split('Panašios prekės')[0].split('Nario prekės')[0],raw.get('price') if raw.get('currency')=='EUR' else None,raw['url'],datetime.now(timezone.utc).isoformat())
+        costs,notes=fee_evidence(listing_section(text,title)+'\n'+listing_context(text,title),raw.get('price') if raw.get('currency')=='EUR' else None,raw['url'],datetime.now(timezone.utc).isoformat())
         raw['costs']=costs
         detail=normalize(c,raw,'authorized_browser_detail')
         detail['delivery_notes']=notes
@@ -288,12 +367,17 @@ def collect(root,normalize,c,config_dir=Path('/config')):
                         if statuses[-1]['state'] in BLOCKED:
                             return list(records.values()), statuses
                         continue
+                    if not same_vinted_item(record['url'], page.url):
+                        statuses.append(dict(source='authorized_browser', state='PARSING_FAILURE', query=record['url'], error='Navigation ended on a different listing or page'))
+                        continue
                     if last_missing:
                         records[record['id']] = removed_record(record, text)
                         successful_details.append(record['id'])
                         continue
                     raw = raws.get(record['id'], {'url':record['url'],'title':record['title'],'country':record['country'],'currency':record['currency'],'price':None})
-                    records[record['id']] = read_detail(page, raw, record, text)
+                    detail = read_detail(page, raw, record, text)
+                    if detail is not None:
+                        records[record['id']] = detail
                 except Exception as exc:
                     if not transient(exc):
                         raise

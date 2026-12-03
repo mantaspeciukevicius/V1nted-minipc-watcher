@@ -2,7 +2,7 @@
 
 Personal Vinted.lt and Skelbiu.lt mini PC monitoring on LarkBox, with persistent history and Telegram reports.
 
-**Documentation updated 27 November 2026.** The repository now includes the latest deployed source and tests, with safe configuration examples. See [DEPLOYMENT.md](DEPLOYMENT.md) for deployment boundaries and required local setup.
+**Documentation updated 3 December 2026.** The repository now includes the latest deployed source and tests, with safe configuration examples. See [DEPLOYMENT.md](DEPLOYMENT.md) for deployment boundaries and required local setup.
 
 ## Current behavior
 
@@ -69,7 +69,7 @@ Secrets stay in the live `.env` file (never commit it). Read-only configuration 
 | `RETENTION_DAYS` | Backup retention; price history is not pruned |
 | `ENABLE_TELEGRAM` | Enabled with locally configured token/chat |
 
-CPU ceilings and approval: `config/cpu-policy.json`. Browser query/budget/pagination bounds: `config/browser.json`, `config/skelbiu.json`. Bounded retry/incident thresholds: `config/recovery.json`. Brave remains unconfigured. Access authorization is a private local record; do not publish it.
+CPU ceilings and approval: `config/cpu-policy.json`. Browser query/budget/pagination bounds: `config/browser.json`, `config/skelbiu.json`. Bounded retry/incident thresholds: `config/recovery.json`. The deployed watcher uses local Chromium/Playwright and manual imports. Brave remains unconfigured. The watcher has no Firecrawl integration. Access authorization is a private local record; do not publish it.
 
 After `.env` changes:
 
@@ -103,11 +103,13 @@ docker exec vinted-minipc-watcher python /app/monitor.py check
 
 ## Tests
 
-Latest deployed version: **355 tests passed** on host and in container. Ordinary tests do not make live marketplace requests. Run with strict-target defaults for the historical policy regressions; dedicated tests separately exercise the 20% negotiation setting:
+GitHub Actions runs the unit suite and validates Compose on pushes to main and pull requests. The tests use fixtures and mocks for marketplace and Telegram calls. Run with strict-target defaults for the historical policy regressions; dedicated tests separately exercise the 20% negotiation setting:
 
 ```bash
 docker exec -e NEGOTIATION_MARGIN_PERCENT=0 vinted-minipc-watcher python -m unittest discover -s /tests -q
 ```
+
+A manual check reports a busy watcher if a scheduled or manual scan already holds the execution lock. Retry after that scan finishes.
 
 An isolated smoke run uses a temporary database with external sources and Telegram disabled; it is not a live search:
 

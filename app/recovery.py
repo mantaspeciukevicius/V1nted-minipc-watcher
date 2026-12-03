@@ -90,10 +90,15 @@ def update_health(c,statuses,cfg=None,at=None):
         for name,s in failed.items():
             old=issues.get(name,{})
             issues[name]={'failures':old.get('failures',0)+1,'first_failure':old.get('first_failure',at.isoformat()),'last_failure':at.isoformat(),'state':s['state'],'operator_review':s['state'] in BLOCKED}
-        if issues and not state['alert_open'] and any(x['failures']>=threshold or x['operator_review'] for x in issues.values()):
+        access_blocked = any(status['state'] in BLOCKED for status in failed.values())
+        new_pause = access_blocked and not state.get('access_alert_open', False)
+        persistent = not state['alert_open'] and any(issue['failures'] >= threshold for issue in issues.values())
+        if new_pause or persistent:
             events.append({'event':'persistent_failure','marketplace':market,'issues':dict(issues),'at':at.isoformat()});state['alert_open']=True;state['alerted_at']=at.isoformat()
         elif not issues and state['alert_open']:
             events.append({'event':'recovered','marketplace':market,'at':at.isoformat(),'alerted_at':state.get('alerted_at')});state['alert_open']=False
+        if access_blocked or succeeded:
+            state['access_alert_open'] = access_blocked
         state['updated_at']=at.isoformat()
         c.execute('INSERT OR REPLACE INTO app_settings VALUES(?,?)',(key,json.dumps(state,sort_keys=True)))
     return events

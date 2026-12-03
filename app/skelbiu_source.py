@@ -92,6 +92,13 @@ def collect(root,normalize,c,config_dir=Path('/config')):
         text = navigate(page, url, evidence_name)
         if text is None:
             return statuses[-1]['state'] not in BLOCKED
+        try:
+            rendered_id = listing_id(page.url)
+        except ValueError:
+            rendered_id = None
+        if rendered_id != listing_id(url):
+            statuses.append(dict(source='skelbiu', state='PARSING_FAILURE', query=url, error='Navigation ended on a different listing or page'))
+            return True
         title=page.locator('h1'); desc=page.locator('.item-description .description'); price=page.locator('.item-title-container .price'); loc=page.locator('.item-title-container .cities-name'); head=page.locator('.item-title-container')
         if not title.count() or not desc.count():
             statuses.append(dict(source='skelbiu',state='PARSING_FAILURE',query=url,error='Listing title/description missing')); return True

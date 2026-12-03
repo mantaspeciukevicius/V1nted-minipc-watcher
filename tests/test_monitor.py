@@ -1,4 +1,4 @@
-import unittest, tempfile, os, json, sys
+import io, unittest, tempfile, os, json, sys
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from unittest.mock import patch
@@ -194,7 +194,7 @@ class MonitorTests(unittest.TestCase):
     def test_seller_price_to_vinted_display_does_not_claim_target_crossing(self):
         m.observe(self.c, self.row(price=150), 'first')
         new = dict(self.row(price=100), source='authorized_browser_card', price_basis='MARKET_DISPLAY')
-        self.assertEqual(m.observe(self.c, new, 'second')[0], 'NO_CHANGE')
+        self.assertEqual(m.observe(self.c, new, 'second')[0], 'NEW_UNVERIFIED_CANDIDATE')
         self.assertNotIn('last_price_decrease', new)
 
     def test_skelbiu_displayed_card_and_detail_asking_prices_are_comparable(self):
@@ -222,5 +222,79 @@ class MonitorTests(unittest.TestCase):
         m.observe(self.c, self.row(price=105), 'second')
         m.observe(self.c, unknown, 'third')
         self.assertEqual(m.observe(self.c, new, 'fourth')[0], 'NO_CHANGE')
+
+    def test_first_eligible_price_alerts_once_across_missing_prices(self):
+        def card(price):
+            return dict(self.row(price=price), source='authorized_browser_card', price_basis='MARKET_DISPLAY')
+
+        self.assertEqual(m.observe(self.c, card(None), 'first')[0], 'NO_CHANGE')
+        self.assertEqual(m.observe(self.c, card(110), 'second')[0], 'NEW_UNVERIFIED_CANDIDATE')
+        self.assertEqual(m.observe(self.c, card(None), 'third')[0], 'NO_CHANGE')
+        self.assertEqual(m.observe(self.c, card(110), 'fourth')[0], 'NO_CHANGE')
+
+    def test_unchanged_reverification_does_not_repeat_candidate_alert(self):
+        evidence = {
+            'details_confirmed': True, 'evidence_source': 'manual verification',
+            'availability': 'AVAILABLE_CONFIRMED', 'availability_evidence': 'rendered available',
+            'delivery': 'DIRECT_LT_CONFIRMED', 'delivery_evidence': 'checkout',
+        }
+        original = self.row(**evidence)
+        first_at = datetime.now(timezone.utc) - timedelta(days=2)
+        for key in ('observed_at', 'specs_observed_at', 'availability_observed_at', 'delivery_observed_at'):
+            original[key] = first_at.isoformat()
+        confirmed = m.confirmed
+        with patch.object(m, 'confirmed', side_effect=lambda record: confirmed(record, at=first_at)):
+            self.assertEqual(m.observe(self.c, original, 'first')[0], 'NEW_VERIFIED_MATCH')
+        self.assertEqual(m.observe(self.c, self.row(**evidence), 'renewed')[0], 'NO_CHANGE')
+        self.assertEqual(m.observe(self.c, self.row(price=90, **evidence), 'lower')[0], 'PRICE_DROP')
+
+    def test_reverification_after_a_verified_price_alert_does_not_repeat_candidate(self):
+        evidence = {
+            'details_confirmed': True, 'evidence_source': 'manual verification',
+            'availability': 'AVAILABLE_CONFIRMED', 'availability_evidence': 'rendered available',
+            'delivery': 'DIRECT_LT_CONFIRMED', 'delivery_evidence': 'checkout',
+        }
+        first_at = datetime.now(timezone.utc) - timedelta(days=2)
+        original = self.row(observed_at=first_at.isoformat())
+        self.assertEqual(m.observe(self.c, original, 'first')[0], 'NEW_UNVERIFIED_CANDIDATE')
+        verified = self.row(price=90, **evidence)
+        for key in ('observed_at', 'specs_observed_at', 'availability_observed_at', 'delivery_observed_at'):
+            verified[key] = (first_at + timedelta(minutes=1)).isoformat()
+        self.assertEqual(m.observe(self.c, verified, 'price_drop')[0], 'PRICE_DROP')
+        self.assertEqual(m.observe(self.c, self.row(price=90, **evidence), 'renewed')[0], 'NO_CHANGE')
+
+    def test_return_requires_explicit_availability_and_can_alert_without_checkout(self):
+        def detail(availability):
+            with patch.dict(os.environ, {'ENABLE_AUTHORIZED_DIRECT_CHECKS': 'true'}):
+                return m.normalize(self.c, {
+                    'url': 'https://www.vinted.lt/items/123-example', 'title': 'Mini PC N100 16GB RAM',
+                    'price': '100', 'details_confirmed': True, 'evidence_source': 'rendered detail',
+                    'availability': availability, 'availability_evidence': 'rendered listing state',
+                }, 'authorized_browser_detail')
+
+        self.assertEqual(m.observe(self.c, detail('AVAILABLE_CONFIRMED'), 'first')[0], 'NEW_UNVERIFIED_CANDIDATE')
+        self.assertEqual(m.observe(self.c, detail('RESERVED'), 'reserved')[0], 'NO_CHANGE')
+        self.assertEqual(m.observe(self.c, detail('UNKNOWN'), 'unverified')[0], 'NO_CHANGE')
+        self.assertEqual(m.observe(self.c, detail('AVAILABLE_CONFIRMED'), 'returned')[0], 'RETURNED_TO_AVAILABLE')
+        self.assertEqual(m.observe(self.c, detail('AVAILABLE_CONFIRMED'), 'unchanged')[0], 'NO_CHANGE')
+
+    def test_automatic_outbox_limit_preserves_parts_for_explicit_drain(self):
+        self.c.executemany("INSERT INTO search_runs(id) VALUES(?)", [('multipart',), ('single',)])
+        self.c.executemany(
+            "INSERT INTO outbox(id,body,state) VALUES(?,?,'PENDING')",
+            [('multipart', 'A' * 3500 + 'B'), ('single', 'C')],
+        )
+        self.c.commit()
+        env = {'ENABLE_TELEGRAM': 'true', 'TELEGRAM_BOT_TOKEN': 'test', 'TELEGRAM_CHAT_ID': 'test'}
+        with patch.dict(os.environ, env), patch.object(m, 'urlopen') as send:
+            send.side_effect = lambda *a, **k: io.StringIO('{"ok":true,"result":{"message_id":123}}')
+            m.flush(self.c, part_limit=1)
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(self.c.execute("SELECT state,attempts FROM outbox WHERE id='multipart'").fetchone()[:], ('PENDING', 0))
+            self.assertEqual(self.c.execute("SELECT COUNT(*) FROM outbox_parts").fetchone()[0], 1)
+            m.flush(self.c, part_limit=None)
+            self.assertEqual(send.call_count, 3)
+            self.assertEqual([json.loads(call.args[0].data)['text'] for call in send.call_args_list], ['A' * 3500, 'B', 'C'])
+        self.assertEqual({row[0] for row in self.c.execute("SELECT state FROM outbox")}, {'DELIVERED'})
 
 if __name__=='__main__': unittest.main()

@@ -7,17 +7,43 @@ from urllib.parse import urljoin,urlsplit,parse_qs
 
 from configuration import EUR_NUMBER, VINTED_FEE_TOTAL
 
-def next_page(links,current):
-    base=urlsplit(current)
+def search_page(url):
+    filters = parse_qs(url.query, keep_blank_values=True)
+    page = filters.pop('page', [])
+    if len(page) > 1 or (page and not re.fullmatch(r'[1-9][0-9]*', page[0])):
+        return None
+    index = int(page[0]) if page else 1
+    route = url.path.rstrip('/')
+    if url.hostname and 'vinted.' in url.hostname:
+        if route != '/catalog':
+            return None
+    else:
+        search = re.fullmatch(r'(/paieska/[^/]+)(?:/([1-9][0-9]*))?', route)
+        if not search or (page and search[2] and index != int(search[2])):
+            return None
+        route = search[1]
+        if search[2]:
+            index = int(search[2])
+    return route, filters, index
+
+
+def next_page(links, current):
+    base = urlsplit(current)
+    current_search = search_page(base)
+    if current_search is None:
+        return None
+    route, filters, index = current_search
     for link in links:
-        target=urljoin(current,link.get('href') or '')
-        u=urlsplit(target);label=(link.get('label') or '').strip().lower()
-        if u.scheme!='https' or u.hostname!=base.hostname:continue
-        if not (u.path.startswith('/catalog') if 'vinted.' in base.hostname else u.path.startswith('/paieska/')):continue
-        if target==current:continue
-        if link.get('rel')=='next' or label in {'2','next','next page','kitas','kitas puslapis','toliau','›','»'}:
+        label = (link.get('label') or '').strip().lower()
+        next_labels = {str(index + 1), 'next', 'next page', 'kitas', 'kitas puslapis', 'toliau', '›', '»'}
+        if 'next' not in (link.get('rel') or '').lower().split() and label not in next_labels:
+            continue
+        target = urljoin(current, link.get('href') or '')
+        url = urlsplit(target)
+        if url.scheme == 'https' and url.hostname == base.hostname and search_page(url) == (route, filters, index + 1):
             return target
     return None
+
 
 def page_link(page,current):
     links=page.locator('a[href]').evaluate_all("es=>es.filter(e=>e.getClientRects().length).map(e=>({href:e.href,label:e.getAttribute('aria-label')||e.innerText,rel:e.rel}))")

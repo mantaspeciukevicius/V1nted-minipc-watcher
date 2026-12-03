@@ -1,8 +1,12 @@
 """Shared bounded detail planning and persistent watchlist cooldowns."""
-import json, math
+import json
+import math
+import os
 from datetime import datetime, timezone, timedelta
 from cpu_policy import assessment, parse, minimum_ram
 DEAD={'SOLD','RESERVED','PURCHASE_IN_PROGRESS','REMOVED'}
+DEAL_PRICES = {'WITHIN_CPU_TARGET', 'NEGOTIATION_CANDIDATE'}
+WATCH_PRICES = {'ABOVE_CPU_TARGET', 'ABOVE_HARD_LIMIT'}
 
 def reassess(record):
     from configuration import evidence
@@ -16,13 +20,21 @@ def reassess(record):
 def with_history(c,record):
     record=reassess(record)
     if record.get('details_confirmed') or record.get('source') not in {'authorized_browser_card','skelbiu_card'}: return record
-    row=c.execute("SELECT body FROM listing_observations WHERE listing_id=? AND source IN ('authorized_browser_detail','skelbiu_detail','manual_import') ORDER BY observed_at DESC,id DESC LIMIT 1",(record['id'],)).fetchone()
+    row=c.execute("SELECT body FROM listing_observations WHERE listing_id=? AND source IN ('authorized_browser_detail','skelbiu_detail','manual_import') ORDER BY utc_instant(observed_at) DESC,id DESC LIMIT 1",(record['id'],)).fetchone()
     if not row: return record
     detail=json.loads(row[0])
     if not detail.get('details_confirmed'): return record
     merged=dict(detail)
-    for key in ('price','currency','asking_eur','fx','observed_at','source','price_basis'):
+    for key in ('price','currency','asking_eur','fx','observed_at','source','price_basis','costs','cost_complete','delivered_eur','tier'):
         if key in record: merged[key]=record[key]
+    for field in ('availability', 'delivery'):
+        evidence_keys = (field + '_evidence', field + '_observed_at')
+        if field in record or any(key in record for key in evidence_keys):
+            for key in (field, *evidence_keys):
+                if key in record:
+                    merged[key] = record[key]
+                else:
+                    merged.pop(key, None)
     merged['specs_observed_at']=detail.get('specs_observed_at') or detail['observed_at']
     if record['classification']=='REJECTED': merged['classification']='REJECTED'
     merged.update(assessment(merged.get('cpu'),merged.get('asking_eur'),merged['classification']))
@@ -41,10 +53,19 @@ def mark_attempt(c,record,at=None):
     at=at or datetime.now(timezone.utc)
     c.execute('INSERT OR REPLACE INTO app_settings VALUES(?,?)',('detail_attempt:'+record['id'],at.isoformat()));c.commit()
 
-def price_crossed(card,old):
-    ceiling=assessment(old.get('cpu'),old.get('asking_eur'),old['classification'])['cpu_max_asking_eur']
-    return (ceiling is not None and card.get('asking_eur') is not None and old.get('asking_eur') is not None
-            and old['asking_eur']>ceiling>=card['asking_eur'] and card.get('currency')==old.get('currency'))
+def price_policy(record, asking_eur):
+    # Price prioritization applies before the detail page has filled in RAM.
+    return assessment(record.get('cpu'), asking_eur, 'LIKELY_MATCH_UNVERIFIED')
+
+
+def price_crossed(card, old):
+    new_amount, old_amount = card.get('asking_eur'), old.get('asking_eur')
+    if new_amount is None or old_amount is None or new_amount >= old_amount or card.get('currency') != old.get('currency'):
+        return False
+    current = price_policy(old, new_amount)['deal_state']
+    previous_state = price_policy(old, old_amount)['deal_state']
+    return current in DEAL_PRICES and current != previous_state
+
 
 def changed_specs(card,old):
     if not card: return False
@@ -61,29 +82,44 @@ def due(c,record,cfg,at=None,card=None):
         detail_stamp=record.get('specs_observed_at') or (record.get('observed_at') if record.get('details_confirmed') else None)
         successful=detail_stamp and last and datetime.fromisoformat(detail_stamp)>=last
         return last is None or bool(successful) or at-last>=timedelta(hours=1)
-    state=assessment(record.get('cpu'),record.get('asking_eur'),record['classification'])['deal_state']
-    ceiling=assessment(record.get('cpu'),record.get('asking_eur'),record['classification'])['cpu_max_asking_eur']
-    price=record.get('asking_eur')
-    low_priority=ceiling is None or (price is not None and price>ceiling*1.5)
-    hours=cfg.get('low_priority_recheck_hours',24) if low_priority else cfg.get('above_target_recheck_hours',6) if above_target(record) else cfg.get('candidate_recheck_hours',2)
-    return last is None or at-last>=timedelta(hours=max(1,float(hours)))
+    price = record.get('asking_eur')
+    policy = price_policy(record, price)
+    ceiling = policy['cpu_max_asking_eur']
+    state = policy['deal_state']
+    low_priority = ceiling is None or state == 'ABOVE_HARD_LIMIT' or (price is not None and price > ceiling * 1.5)
+    if low_priority:
+        hours = cfg.get('low_priority_recheck_hours', 24)
+    elif state in WATCH_PRICES:
+        hours = cfg.get('above_target_recheck_hours', 6)
+    else:
+        hours = cfg.get('candidate_recheck_hours', 2)
+    return last is None or at-last >= timedelta(hours=max(1, float(hours)))
 
-def above_target(record):
-    ceiling=assessment(record.get('cpu'),record.get('asking_eur'),record['classification'])['cpu_max_asking_eur']
-    return ceiling is not None and record.get('asking_eur') is not None and record['asking_eur']>ceiling
 
-def priority(record,old=None):
-    hardware=old if old and old.get('details_confirmed') else record
-    policy=assessment(hardware.get('cpu'),record.get('asking_eur'),hardware['classification'])
-    ceiling=policy['cpu_max_asking_eur'];price=record.get('asking_eur')
-    ratio=price/ceiling if price is not None and ceiling else float('inf')
-    crossing=bool(old and price_crossed(record,old))
-    changed=bool(old and changed_specs(record,old))
-    undersized=hardware.get('ram_gb') is not None and hardware['ram_gb']<minimum_ram()
-    # Within-target candidates first, then near-target hardware; expensive/unknown
-    # systems remain eligible for limited exploration, never dominating refreshes.
-    band=0 if crossing else 1 if ceiling and ratio<=1 and not undersized else 2 if ceiling and ratio<=1.2 and not undersized else 3 if changed else 4 if ceiling and ratio<=1.5 else 5 if not ceiling and price is not None and price<=175 else 6 if ceiling else 7
-    return (band,hardware['classification']=='REJECTED',undersized,ratio,record['id'])
+def priority(record, old=None):
+    hardware = old if old and old.get('details_confirmed') else record
+    price = record.get('asking_eur')
+    policy = price_policy(hardware, price)
+    ceiling = policy['cpu_max_asking_eur']
+    state = policy['deal_state']
+    ratio = price / ceiling if price is not None and ceiling else float('inf')
+    undersized = hardware.get('ram_gb') is not None and hardware['ram_gb'] < minimum_ram()
+    if old and price_crossed(record, old):
+        band = 0
+    elif state == 'WITHIN_CPU_TARGET' and not undersized:
+        band = 1
+    elif state == 'NEGOTIATION_CANDIDATE' and not undersized:
+        band = 2
+    elif old and changed_specs(record, old):
+        band = 3
+    elif state == 'ABOVE_CPU_TARGET' and ratio <= 1.5:
+        band = 4
+    elif ceiling is None and price is not None and price <= float(os.getenv('MAX_ASKING_PRICE_EUR', '175')):
+        band = 5
+    else:
+        band = 6 if ceiling else 7
+    return (band, hardware['classification'] == 'REJECTED', undersized, ratio, record['id'])
+
 
 def plan(c,discovered,tracked,cfg,at=None):
     at=at or datetime.now(timezone.utc);limit=int(cfg.get('max_details',5))
@@ -103,8 +139,9 @@ def plan(c,discovered,tracked,cfg,at=None):
     new_reserve=min(len(fresh),math.ceil(limit*0.6))
     selected=[];watch_count=0
     def watch(item):
-        r,old=item;hardware=dict(old or r,asking_eur=r.get('asking_eur'))
-        return above_target(hardware) and not (old and price_crossed(r,old))
+        r, old = item
+        hardware = old if old and old.get('details_confirmed') else r
+        return price_policy(hardware, r.get('asking_eur'))['deal_state'] in WATCH_PRICES
     watch_limit=max(0,int(cfg.get('max_above_target_details',1)))
     for item in fresh:
         if len(selected)>=new_reserve: break
@@ -116,7 +153,6 @@ def plan(c,discovered,tracked,cfg,at=None):
         if len(selected)>=limit: break
         r,old=item
         if old and known_count>=known_limit: continue
-        state=assessment((old or r).get('cpu'),r.get('asking_eur'),(old or r)['classification'])['deal_state']
         is_watch=watch(item)
         if is_watch and watch_count>=watch_limit: continue
         selected.append(item);known_count+=bool(old);watch_count+=is_watch

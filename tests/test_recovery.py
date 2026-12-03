@@ -85,6 +85,20 @@ class IncidentTests(unittest.TestCase):
         for _ in range(3):self.update([self.status()])
         self.assertEqual(self.update([self.status('DISABLED')]),[]);self.assertTrue(json.loads(self.c.execute('select value from app_settings').fetchone()[0])['alert_open'])
     def test_blocked_source_alerts_immediately(self):self.assertEqual(self.update([self.status('ACCESS_BLOCKED')])[0]['event'],'persistent_failure')
+    def test_new_access_pause_escalates_an_open_ordinary_incident(self):
+        ordinary = self.status(term='n100')
+        for _ in range(3):
+            events = self.update([ordinary])
+        self.assertIn('PERSISTENT SOURCE FAILURE', format_health(events))
+        blocked = self.status('ACCESS_BLOCKED', term='n150')
+        events = self.update([blocked])
+        self.assertIn('SOURCE ACCESS PAUSED', format_health(events))
+        gate = self.status('ACCESS_BLOCKED', term=None)
+        self.assertEqual(self.update([gate]), [])
+        self.assertEqual(self.update([gate]), [])
+        self.assertEqual(self.update([self.status('AUTHORIZED_BROWSER_CHECK', term='n150')]), [])
+        self.assertIn('SOURCE ACCESS PAUSED', format_health(self.update([blocked])))
+
     def test_marketplaces_independent(self):
         for _ in range(3):events=self.update([self.status(),self.status('AUTHORIZED_BROWSER_CHECK',market='skelbiu')])
         self.assertEqual([e['marketplace'] for e in events],['vinted'])

@@ -86,14 +86,25 @@ def build(c,slot,start,end,runs,matches,alerts,confirmed):
     bad=sum(run['outcome']=='PARTIAL_CHECK' for run in runs)
     lines.append(f'Check cycles completed: {len(runs)}; partial/failed: {bad}.')
     new={a['listing_id'] for a in alerts if a['event'] in {'NEW_VERIFIED_MATCH','NEW_UNVERIFIED_CANDIDATE'}}
-    lines.append(f'New qualifying candidates: {len(new)}; seller price drops: {sum(a["event"]=="PRICE_DROP" for a in alerts)}; unverified displayed decreases: {sum(a["event"]=="DISPLAY_PRICE_DECREASE_UNVERIFIED" for a in alerts)}.')
+    alert_counts = collections.Counter(alert['event'] for alert in alerts)
+    crossings = alert_counts['CROSSED_CPU_TARGET']
+    lines.append(
+        f'New qualifying candidates: {len(new)}; seller price drops: {alert_counts["PRICE_DROP"]}; '
+        f'unverified displayed decreases: {alert_counts["DISPLAY_PRICE_DECREASE_UNVERIFIED"]}; '
+        f'price drops crossing the CPU target: {crossings}.'
+    )
     totals={market:collections.Counter() for market in ('vinted','skelbiu')};unique={market:set() for market in totals};legacy=0
     for run in runs:
         counts=json.loads(run['counts'] or '{}');per_run=counts.get('funnel');sources=json.loads(run['sources'] or '[]')
         if per_run is None:
             legacy+=1
             # Historical fallback uses recorded observations, never current snapshots.
-            observations=[json.loads(x[0]) for x in c.execute('SELECT body FROM listing_observations WHERE observed_at>=? AND observed_at<=?',(run['started'],run['completed']))]
+            observations = [
+                json.loads(row[0]) for row in c.execute(
+                    'SELECT body FROM listing_observations WHERE utc_instant(observed_at) BETWEEN utc_instant(?) AND utc_instant(?)',
+                    (run['started'], run['completed']),
+                )
+            ]
             per_run=funnel(sources,observations,datetime.fromisoformat(run['completed']))
         for market in totals:
             totals[market].update(per_run.get(market,{}));unique[market].update(i for s in sources if market_of(s)==market for i in s.get('listing_ids',[]))
@@ -117,5 +128,5 @@ def build(c,slot,start,end,runs,matches,alerts,confirmed):
     errors=failure_lines(runs)
     lines.extend(['Source issues: '+str(len(errors))+' affected query/error groups.']+errors if errors else ['Source issues: none in this window.'])
     lines.append(f'Uses checks completed before {slot.strftime("%H:%M")}; that slot’s browser check runs afterward. Missing delivery/cost evidence remains unknown.')
-    metrics={'notification_format':2,'report_version':3,'funnel':{k:dict(v) for k,v in totals.items()},'review_reasons':review,'watchlist':watch,'availability':changes,'availability_destinations':dest,'legacy_funnel_runs':legacy,'source_issue_groups':len(errors),'stored_candidates':len(matches),'fresh_detail_candidates':fresh_candidates}
+    metrics={'notification_format':2,'report_version':3,'funnel':{k:dict(v) for k,v in totals.items()},'review_reasons':review,'watchlist':watch,'availability':changes,'availability_destinations':dest,'legacy_funnel_runs':legacy,'source_issue_groups':len(errors),'cpu_target_crossings':crossings,'stored_candidates':len(matches),'fresh_detail_candidates':fresh_candidates}
     return '\n'.join(lines),metrics,'PARTIAL_CHECK' if bad or errors else 'AUTHORIZED_BROWSER_CHECK' if runs else 'NO_USABLE_RESULTS'

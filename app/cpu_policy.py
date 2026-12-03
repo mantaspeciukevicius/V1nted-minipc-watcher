@@ -10,27 +10,43 @@ def minimum_ram():
     return int(os.getenv('MIN_RAM_GB','12'))
 
 def cpu_models(text):
-    t=re.sub(r'\b([4-9]\d{3})[ -]+u\b',r'\1u',text.lower())
+    t=re.sub(r'\b([2-9]\d{3})[ -]+u\b',r'\1u',text.lower())
     found = {'N' + model for model in re.findall(
         r'\bn\s*-?\s*(95|97|100|150|200|250|300|305|350|355|[345]\d{3})\b', t
     )}
-    found.update(model.upper() for model in re.findall(r'\b([4-9]\d{3}u)\b', t))
+    found.update(model.upper() for model in re.findall(r'\b([2-9]\d{3}u)\b', t))
     found.update(
         f'{series.upper()}-{model.upper()}'
         for series, model in re.findall(r'\b(i[3579])[- ]*(\d{3,5}[a-z]{0,3})\b', t)
+    )
+    found.update(
+        (model + suffix).upper()
+        for model, suffix in re.findall(
+            r'\bryzen\s+(?:[3579]\s+)?(?:pro\s+)?([2-9]\d{3})(?:[ -]*(hx3d|x3d|hs|hx|ge|xt|af|[ufhgxe]))?\b', t
+        )
     )
     return found
 
 def installed_ram(text):
     unit = r'(?:gb|go|гб|gib)\b'
-    non_ram = r'(?:ssd|nvme|hdd|emmc|storage|disk(?:as)?|dysk|flash|rom|vram|gddr[34567]x?|(?:video|graphics)\s+memory)\b'
+    ram_size = r'(?:2|4|6|8|12|16|20|24|32|36|40|48|64|96|128|192|256)'
+    compact_options = rf'\b{ram_size}\s*(?:[/–—-]|\b(?:or|lub|arba)\b)\s*{ram_size}\s*{unit}'
+
+    non_ram = (
+        r'(?:ssd|nvme|hdd|emmc|storage|disk(?:as)?|dysk|(?:usb\s+)?flash|rom|vram'
+        r'|gddr[34567]x?|(?:shared\s+)?(?:video|graphics)\s+memory)\b'
+    )
     interface = r'(?:m\.?2|sata|pcie(?:\s+\d(?:\.\d)?)?)\b'
     preceding = re.compile(rf'\b(?:{non_ram}(?:\s+{interface})?|{interface})\s*[:=]?\s*$')
-    following = re.compile(rf'\s*(?:{interface}\s*)?{non_ram}')
+    following = re.compile(rf'[ \t]*(?:{interface}[ \t]*)?{non_ram}')
     values = []
 
     def labeled_non_ram(match):
         return preceding.search(match.string[:match.start()]) or following.match(match.string, match.end())
+
+    if any(not labeled_non_ram(match) for match in re.finditer(compact_options, text)):
+        return None
+    text = re.sub(compact_options, ' ', text)
 
     def collect_modules(match, amount):
         if not labeled_non_ram(match):
@@ -49,7 +65,7 @@ def installed_ram(text):
     text = re.sub(mixed, collect_mixed_modules, text)
     mb = r'\b(4096|6144|8192|12288|16384|20480|24576|32768|40960|49152|65536|98304|131072|262144)\s*mb\s*(?:ram|ddr[345])'
     values.extend(int(match[1]) // 1024 for match in re.finditer(mb, text) if not labeled_non_ram(match))
-    single = rf'\b(2|4|6|8|12|16|20|24|32|36|40|48|64|96|128|192|256)\s*{unit}'
+    single = rf'\b({ram_size})\s*{unit}'
     for match in re.finditer(single, text):
         if not labeled_non_ram(match):
             values.append(int(match[1]))
@@ -61,8 +77,7 @@ def parse(text):
     t = text.lower().replace('×', 'x')
     found = cpu_models(t)
     cpu = next(iter(found)) if len(found) == 1 else None
-    incomplete=bool(re.search(r'barebones?|without\s+ram|no\s+ram|be\s+(?:ram|atminties)|ram\s+(?:optional|sold separately)|\d+\s*gb.{0,15}(?:optional|papildomai|atskirai)|(?:optional|upgrade|papildomai).{0,25}\d+\s*gb',t))
-    incomplete = incomplete or bool(set(flags) & {'RAM_NOT_INSTALLED', 'OPTIONAL_CONFIGURATION'})
+    incomplete = bool(set(flags) & {'RAM_NOT_INSTALLED', 'OPTIONAL_CONFIGURATION'})
     ram = None if incomplete else installed_ram(memory_text(t))
     policy=policies().get(cpu,{})
     cls='REJECTED' if ram is not None and ram<minimum_ram() else 'LIKELY_MATCH_UNVERIFIED' if cpu and ram and policy.get('status')=='approved' else 'NEEDS_MANUAL_REVIEW'

@@ -1,6 +1,7 @@
 import os, unittest
 from unittest.mock import patch
 from cpu_policy import parse, assessment
+from configuration import evidence
 from notifications import format_alert
 class NegotiationRamTests(unittest.TestCase):
  def test_compact_m2_storage(self):
@@ -14,18 +15,38 @@ class NegotiationRamTests(unittest.TestCase):
   self.assertIsNone(parse('N100 8GB RAM or 16GB RAM 256GB M.2 SSD')[1])
  def test_supported_memory_layout_is_not_installed_ram(self):
   for specs in ('supports 2x8GB RAM', 'supports DDR5 16 GB RAM',
-                'supports 8GB or 16GB RAM', 'palaiko iki 8GB + 8GB RAM'):
+                'supports 8GB or 16GB RAM', 'palaiko iki 8GB + 8GB RAM',
+                'RAM upgradable to 32 GB', 'Memory: 16 GB (maximum)', '16GB (upgradable)'):
    with self.subTest(specs=specs):
     self.assertEqual(parse(f'N100 {specs}'), ('N100', None, 'NEEDS_MANUAL_REVIEW'))
 
+ def test_upgradable_limit_preserves_installed_capacity(self):
+  self.assertEqual(parse('N100 8 GB installed RAM, expandable to 16 GB'),
+                   ('N100', 8, 'REJECTED'))
+  self.assertEqual(parse('N100 16 GB RAM (upgradable to 32 GB)')[:2], ('N100', 16))
+
+ def test_excluded_ram_and_shortened_choices_require_review(self):
+  for specs in ('RAM 16 GB not included', 'RAM: 2x8 GB (not installed)',
+                '16/32 GB RAM', '16–32 GB RAM', '16 or 32 GB RAM'):
+   with self.subTest(specs=specs):
+    self.assertEqual(parse(f'N100 {specs}'), ('N100', None, 'NEEDS_MANUAL_REVIEW'))
+
+ def test_storage_label_on_next_line_preserves_ram(self):
+  self.assertEqual(parse('N100\n16 GB\nStorage: 256 GB')[:2], ('N100', 16))
+
+ def test_defect_denial_does_not_remove_other_defect_evidence(self):
+  self.assertNotIn('DEFECTIVE', evidence('The computer is not defective.'))
+  self.assertIn('DEFECTIVE', evidence('The computer is not defective, but the power connector is broken.'))
+
  def test_non_ram_capacity_does_not_qualify(self):
-  for specs in ('256 GB PCIe 3.0 NVMe SSD', 'SSD M.2 256GB', '16 GB VRAM', '2x8 GB SSD'):
+  for specs in ('256 GB PCIe 3.0 NVMe SSD', 'SSD M.2 256GB', '16 GB VRAM', '2x8 GB SSD',
+                '16 GB shared graphics memory', '16 GB USB flash drive', 'SSD 128/256 GB'):
    with self.subTest(specs=specs):
     self.assertEqual(parse(f'N100 {specs}'), ('N100', None, 'NEEDS_MANUAL_REVIEW'))
     self.assertEqual(parse(f'N100 16GB RAM; {specs}')[:2], ('N100', 16))
 
  def test_other_cpu_family_can_conflict_with_approved_model(self):
-  for other_cpu in ('Celeron N5105', 'Core i5-6500T'):
+  for other_cpu in ('Celeron N5105', 'Core i5-6500T', 'Ryzen 5 3500U', 'Ryzen 5 2400GE', 'Ryzen 7 7840HS'):
    with self.subTest(other_cpu=other_cpu):
     self.assertEqual(parse(f'Mini PC Intel N100 / {other_cpu}, 16GB RAM'),
                      (None, 16, 'NEEDS_MANUAL_REVIEW'))
@@ -34,9 +55,19 @@ class NegotiationRamTests(unittest.TestCase):
   self.assertEqual(parse('N100 16GB RAM; €110 / €150')[2], 'NEEDS_MANUAL_REVIEW')
   self.assertEqual(parse('N100 16GB RAM; €110 / 110.00 EUR')[2], 'LIKELY_MATCH_UNVERIFIED')
 
+ def test_variant_prices_keep_current_asking_amounts_only(self):
+  self.assertIn('MULTIPLE_CONFIGURATION_PRICES', evidence('16GB RAM EUR 110 / EUR 150'))
+  self.assertIn('MULTIPLE_CONFIGURATION_PRICES', evidence('16GB RAM 110,00\u00a0€ / 150,00\u00a0€'))
+  self.assertIn('MULTIPLE_CONFIGURATION_PRICES',
+                evidence('16GB RAM €110 + shipping €5, or 32GB RAM €150'))
+  self.assertNotIn('MULTIPLE_CONFIGURATION_PRICES',
+                   evidence('16GB RAM, paid €180 originally, now €110 plus Shipping: from €5'))
+
  def test_vinted_fee_total_is_not_a_second_configuration_price(self):
   for display in ('€135.67\n\n€143.15incl. Vinted fee',
-                  '135,67 €\n\n143,15 €įsk. Vinted mokestį'):
+                  '135,67 €\n\n143,15 €įsk. Vinted mokestį',
+                  '135,67\u00a0€\n143,15\u00a0€inkl. Vinted-Gebühr',
+                  '€\u00a0135,67\n€\u00a0143,15incl. Vinted-kosten'):
    with self.subTest(display=display):
     self.assertEqual(parse(f'Mini PC\n{display}\nIntel N150\n12 GB RAM DDR5'),
                      ('N150', 12, 'LIKELY_MATCH_UNVERIFIED'))

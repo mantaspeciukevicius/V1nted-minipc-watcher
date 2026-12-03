@@ -73,6 +73,12 @@ class DecisionTests(unittest.TestCase):
         self.assertIn('recovered in a later check', failure_lines([failing_run, other, matching])[0])
 
     def test_global_pipeline_failure_visible(self):self.assertIn('source_pipeline',failure_lines([self.runrow([dict(source='source_pipeline',state='SEARCH_PROVIDER_FAILURE')])])[0])
+    def test_daily_counts_cpu_target_crossing_as_separate_price_decrease(self):
+        alerts = [{'event': 'CROSSED_CPU_TARGET', 'listing_id': 'vinted:123'}]
+        body, counts, _ = build(self.c, self.at, self.at - timedelta(days=1), self.at, [], [], alerts, lambda _: False)
+        self.assertIn('price drops crossing the CPU target: 1', body)
+        self.assertEqual(counts['cpu_target_crossings'], 1)
+
     def test_daily_no_duplicated_technical_footer(self):
         with contextlib.redirect_stdout(io.StringIO()):m.daily_summary(self.c,self.at.astimezone(m.zone()))
         body=self.c.execute('select body from outbox').fetchone()[0];self.assertNotIn('Mini PC watcher —',body);self.assertNotIn('Source brave:',body);self.assertNotIn('since tracking began',body)
@@ -81,6 +87,17 @@ class DecisionTests(unittest.TestCase):
         run=self.runrow([self.status()],counts={'funnel':funnel([self.status()],[self.row()],self.at)})
         body,metrics,_=build(self.c,self.at,self.at-timedelta(days=1),self.at,[run],[self.row()],[],lambda r:False)
         self.assertIn('searches 1/1',body);self.assertNotIn('9000',body);self.assertEqual(metrics['funnel']['skelbiu']['within_target'],1)
+    def test_legacy_funnel_matches_observations_by_instant_across_offsets(self):
+        record = self.row(observed_at=(self.at - timedelta(seconds=30)).isoformat())
+        m.observe(self.c, record, 'fixture')
+        legacy_offset = datetime.fromisoformat(record['observed_at']).astimezone(timezone(timedelta(hours=2)))
+        self.c.execute('UPDATE listing_observations SET observed_at=?', (legacy_offset.isoformat(),))
+        run = self.runrow([self.status()])
+        _, metrics, _ = build(
+            self.c, self.at, self.at - timedelta(days=1), self.at, [run], [], [], lambda _: False,
+        )
+        self.assertEqual(metrics['funnel']['skelbiu']['detail_successes'], 1)
+
     def test_availability_first_vs_transition(self):
         r=self.row();m.observe(self.c,r,'fixture');self.c.execute('insert into availability_history(listing_id,observed_at,state) values(?,?,?)',(r['id'],(self.at+timedelta(hours=1)).isoformat(),'SOLD'))
         counts,dest=availability_counts(self.c,self.at-timedelta(seconds=1),self.at+timedelta(hours=2));self.assertEqual(counts['initial'],1);self.assertEqual(counts['transitions'],1);self.assertEqual(dest['SOLD'],1)
