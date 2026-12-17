@@ -48,7 +48,7 @@ class HourlyReportingTests(unittest.TestCase):
         with self.sources([self.row()]): m.check('scheduled','hour-1')
         with self.sources([self.row(90)]): m.check('scheduled','hour-2')
         self.assertEqual(self.states(),['PENDING','PENDING'])
-        self.assertIn('PRICE_DROP',self.c.execute('SELECT body FROM outbox ORDER BY rowid DESC').fetchone()[0])
+        self.assertIn('Price drop',self.c.execute('SELECT body FROM outbox ORDER BY rowid DESC').fetchone()[0]); self.assertEqual(self.c.execute('SELECT event FROM alerts_sent ORDER BY rowid DESC').fetchone()[0],'PRICE_DROP')
     def test_rejected_listing_is_quiet(self):
         r=self.row(); r['classification']='REJECTED'
         with self.sources([r]): m.check('scheduled','hour-1')

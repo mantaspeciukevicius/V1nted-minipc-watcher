@@ -99,6 +99,14 @@ def price_from_text(text):
 
 
 def candidate_hint(title):
+    import tracking
+    from product_policy import candidate as goggles_candidate,parse as goggles_parse,settings as product_settings
+    if goggles_candidate(title):return product_settings().get('enabled') and tracking.current()['skyzone'] and goggles_parse(title)['classification']!='REJECTED'
+    if tracking.term_match(title):return True
+    if not tracking.current()['pcs']:return False
+    return pc_candidate_hint(title)
+
+def pc_candidate_hint(title):
     t=title.lower()
     from cpu_policy import parse
     cpu,_,_=parse(title)
@@ -200,6 +208,8 @@ def collect(root,normalize,c,config_dir=Path('/config')):
     gate=root/'browser-access-paused.json'
     if gate.exists(): return [],[{'source':'authorized_browser','state':'ACCESS_BLOCKED','error':'Browser paused after access challenge; inspect browser-evidence and use browser-resume after resolving authorization/access'}]
     cfg['queries']=list(dict.fromkeys(cfg['queries']+choose_terms(c,'vinted',rotating,1,cfg,'vinted_rotation')))
+    from product_policy import search_terms
+    cfg['queries']=search_terms(cfg['queries'],config_dir)
     from playwright.sync_api import sync_playwright
     stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')
     evidence=root/'browser-evidence'/stamp; evidence.mkdir(parents=True,exist_ok=True)

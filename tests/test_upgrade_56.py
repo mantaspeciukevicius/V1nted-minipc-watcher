@@ -75,6 +75,6 @@ class Improvements(unittest.TestCase):
             self.assertIsInstance(card,dict)
         self.assertEqual(sum(candidate_hint(c['title']) for c in cards),0)
         self.assertEqual(price_from_text(cards[0]['price']),('31.92','EUR'))
-    def test_source_failure_preserved_in_alert(self):
+    def test_source_failure_kept_out_of_compact_item_alert(self):
         text=notification_body('Source skelbiu: ACCESS_BLOCKED (1 checks)',[(self.r,'PRICE_DROP',None)])
-        self.assertIn('Source limitations:',text);self.assertIn('ACCESS_BLOCKED',text)
+        self.assertNotIn('Source limitations:',text);self.assertNotIn('ACCESS_BLOCKED',text);self.assertIn(self.r['url'],text)

@@ -4,6 +4,7 @@ History is stored in existing app_settings. Access failures are not zero-result 
 """
 import json,math,os,re
 from cpu_policy import policies, minimum_ram
+from product_policy import is_goggles, assess, DEAL_STATES
 from datetime import datetime,timezone
 
 def key(term): return re.sub(r'\s+',' ',term.strip().casefold())
@@ -46,8 +47,8 @@ def choose_terms(c,market,terms,count,cfg,cursor_key):
     return chosen
 
 def useful(r,at):
-    if not r.get('details_confirmed') or r.get('classification') not in {'VERIFIED_MATCH','LIKELY_MATCH_UNVERIFIED'} or r.get('ram_gb',0) is None or r.get('ram_gb',0)<minimum_ram(): return False
-    if policies().get(r.get('cpu'),{}).get('status')!='approved': return False
+    if not r.get('details_confirmed') or r.get('classification') not in {'VERIFIED_MATCH','LIKELY_MATCH_UNVERIFIED'} or (not is_goggles(r) and (r.get('ram_gb',0) is None or r.get('ram_gb',0)<minimum_ram())): return False
+    if not is_goggles(r) and policies().get(r.get('cpu'),{}).get('status')!='approved': return False
     if r.get('availability') in {'SOLD','RESERVED','PURCHASE_IN_PROGRESS','REMOVED','ACCESS_BLOCKED'}: return False
     try:
         stamp=datetime.fromisoformat(r.get('specs_observed_at') or r['observed_at'])
@@ -70,7 +71,7 @@ def record_run(c,statuses,records,known_ids,at=None):
         row['successes']=row.get('successes',0)+int(success);row['failures']=row.get('failures',0)+int(not success)
         if success:
             ids=set(s.get('listing_ids',[]));valid=[i for i in ids if i in by_id and useful(by_id[i],at)]
-            qualifying=[i for i in valid if by_id[i].get('deal_state')=='WITHIN_CPU_TARGET']
+            qualifying=[i for i in valid if assess(by_id[i])['deal_state'] in DEAL_STATES]
             credit=lambda items:sum(1/len(associations[i]) for i in items)
             new_valid=credit([i for i in valid if i not in known_ids]);new_qualified=credit([i for i in qualifying if i not in known_ids])
             duration=max(0,float(s.get('duration_seconds',0)))

@@ -5,6 +5,7 @@ No browser activity, notification sending or historic evidence mutation occurs h
 import collections,json
 from datetime import datetime,timezone,timedelta
 from cpu_policy import assessment,policies,minimum_ram,cpu_models
+from product_policy import is_goggles,assess as product_assessment,DEAL_STATES
 from search_quality import useful
 from recovery import FAILURES, SUCCESS, check_scopes, marketplace as market_of, scope
 
@@ -20,6 +21,10 @@ def fresh(r,at):
     except (TypeError,ValueError,KeyError):return False
 
 def reason(r,at):
+    if is_goggles(r):
+        if r.get('classification')=='REJECTED':return 'INCOMPLETE'
+        if r.get('classification')=='NEEDS_MANUAL_REVIEW':return 'OTHER_REVIEW'
+        return 'QUALIFIED' if fresh(r,at) else 'STALE'
     models=cpu_models(r.get('title','')+'\n'+r.get('description',''))
     if len(models)>1:return 'CPU_CONFLICT'
     if not r.get('cpu'):return 'CPU_UNKNOWN'
@@ -39,8 +44,8 @@ def funnel(statuses,records,at=None):
         selected=[s for s in statuses if market_of(s)==market];queries=[s for s in selected if s.get('search_term')]
         rs={r['id']:r for r in records if r['id'].startswith(market+':')};ids={i for s in queries for i in s.get('listing_ids',[])}
         detailed=[r for r in rs.values() if r.get('source') in {'authorized_browser_detail','skelbiu_detail','manual_import'} and r.get('details_confirmed')]
-        hardware=[r for r in detailed if useful(r,at)]
-        result[market]={'term_attempts':len(queries),'term_successes':sum(s['state'] in SUCCESS for s in queries),'term_failures':sum(s['state'] in FAILURES for s in queries),'raw_cards':sum(s.get('raw_count',0) for s in queries),'relevant_candidates':len(ids),'duplicate_hits':sum(s.get('duplicate_count',0) for s in queries),'detail_attempts':sum(s.get('details_attempted',0) for s in selected),'detail_successes':len(detailed),'hardware_matches':len(hardware),'navigation_retries':sum(len(s.get('navigation_retry_events',[])) for s in selected),'retry_recoveries':sum(bool(e.get('recovered')) for s in selected for e in s.get('navigation_retry_events',[])),'browser_restarts':sum(e.get('action')=='restart browser' for s in selected for e in s.get('navigation_retry_events',[])),'within_target':sum(assessment(r.get('cpu'),r.get('asking_eur'),r['classification'])['deal_state']=='WITHIN_CPU_TARGET' for r in hardware)}
+        hardware=[r for r in detailed if not is_goggles(r) and useful(r,at)]
+        result[market]={'term_attempts':len(queries),'term_successes':sum(s['state'] in SUCCESS for s in queries),'term_failures':sum(s['state'] in FAILURES for s in queries),'raw_cards':sum(s.get('raw_count',0) for s in queries),'relevant_candidates':len(ids),'duplicate_hits':sum(s.get('duplicate_count',0) for s in queries),'detail_attempts':sum(s.get('details_attempted',0) for s in selected),'detail_successes':len(detailed),'hardware_matches':len(hardware),'goggles_matches':sum(is_goggles(r) and useful(r,at) for r in detailed),'navigation_retries':sum(len(s.get('navigation_retry_events',[])) for s in selected),'retry_recoveries':sum(bool(e.get('recovered')) for s in selected for e in s.get('navigation_retry_events',[])),'browser_restarts':sum(e.get('action')=='restart browser' for s in selected for e in s.get('navigation_retry_events',[])),'within_target':sum(assessment(r.get('cpu'),r.get('asking_eur'),r['classification'])['deal_state']=='WITHIN_CPU_TARGET' for r in hardware)}
     return result
 
 def availability_counts(c,start,end):
@@ -82,6 +87,7 @@ def failure_lines(runs):
 
 
 def build(c,slot,start,end,runs,matches,alerts,confirmed):
+    goggles=[r for r in matches if is_goggles(r)];matches=[r for r in matches if not is_goggles(r)]
     at=end;lines=[f'DAILY MINI PC REPORT — {slot.isoformat()}',f'Window: {start.astimezone(slot.tzinfo).isoformat()} → {slot.isoformat()}',f'Installed RAM minimum: {minimum_ram()} GB; CPU price ceilings unchanged.']
     bad=sum(run['outcome']=='PARTIAL_CHECK' for run in runs)
     lines.append(f'Check cycles completed: {len(runs)}; partial/failed: {bad}.')
@@ -124,6 +130,7 @@ def build(c,slot,start,end,runs,matches,alerts,confirmed):
     if legacy:lines.append(f'Historical funnel reconstructed for {legacy} checks; unavailable detail-attempt counters may be incomplete.')
     changes,dest=availability_counts(c,start,end)
     lines.append(f'Availability: {changes["initial"]} first observations; {changes["transitions"]} actual changes'+(' ('+', '.join(f'{k.lower()} {v}' for k,v in sorted(dest.items()))+')' if dest else '')+'.')
+    if goggles:lines.append(f'Skyzone goggles stored: {len(goggles)}; fresh detail matches {sum(fresh(r,at) for r in goggles)}. Separate goggles price policy applies.')
     lines.append(f'Stored candidates: {len(matches)}; fresh detail evidence: {fresh_candidates}; stale/unverified: {len(matches)-fresh_candidates}; fully confirmed: {sum(confirmed(r) for r in matches)}.')
     errors=failure_lines(runs)
     lines.extend(['Source issues: '+str(len(errors))+' affected query/error groups.']+errors if errors else ['Source issues: none in this window.'])

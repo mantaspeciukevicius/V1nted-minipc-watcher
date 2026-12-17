@@ -1,15 +1,24 @@
 """Shared bounded detail planning and persistent watchlist cooldowns."""
 import json
+import tracking
 import math
 import os
 from datetime import datetime, timezone, timedelta
 from cpu_policy import assessment, parse, minimum_ram
+from product_policy import assess, is_goggles, DEAL_STATES, WATCH_STATES
 DEAD={'SOLD','RESERVED','PURCHASE_IN_PROGRESS','REMOVED'}
-DEAL_PRICES = {'WITHIN_CPU_TARGET', 'NEGOTIATION_CANDIDATE'}
-WATCH_PRICES = {'ABOVE_CPU_TARGET', 'ABOVE_HARD_LIMIT'}
+DEAL_PRICES = DEAL_STATES
+WATCH_PRICES = WATCH_STATES
 
 def reassess(record):
     from configuration import evidence
+    if record.get('product_type')==tracking.CUSTOM:return dict(record,**assess(record))
+    if is_goggles(record):
+        from product_policy import parse as goggles_parse
+        result=dict(record);parsed=goggles_parse(record.get('title',''),record.get('description',''),details=bool(record.get('details_confirmed')))
+        if parsed['classification'] in {'REJECTED','NEEDS_MANUAL_REVIEW'}:result['classification']=parsed['classification']
+        result['configuration_flags']=list(dict.fromkeys(record.get('configuration_flags',[])+parsed['configuration_flags']))
+        result.update(assess(result));return result
     result=dict(record);cpu,ram,cls=parse(record.get('title','')+'\n'+record.get('description',''))
     result.update(cpu=cpu,ram_gb=ram)
     if result['classification']!='REJECTED' and cls in {'REJECTED','NEEDS_MANUAL_REVIEW'}: result['classification']=cls
@@ -37,7 +46,7 @@ def with_history(c,record):
                     merged.pop(key, None)
     merged['specs_observed_at']=detail.get('specs_observed_at') or detail['observed_at']
     if record['classification']=='REJECTED': merged['classification']='REJECTED'
-    merged.update(assessment(merged.get('cpu'),merged.get('asking_eur'),merged['classification']))
+    merged.update(assess(merged))
     return reassess(merged)
 
 def previous(c,marketplace):
@@ -55,7 +64,7 @@ def mark_attempt(c,record,at=None):
 
 def price_policy(record, asking_eur):
     # Price prioritization applies before the detail page has filled in RAM.
-    return assessment(record.get('cpu'), asking_eur, 'LIKELY_MATCH_UNVERIFIED')
+    return assess(record,asking_eur,classification='LIKELY_MATCH_UNVERIFIED')
 
 
 def price_crossed(card, old):
@@ -69,9 +78,9 @@ def price_crossed(card, old):
 
 def changed_specs(card,old):
     if not card: return False
-    changed=any(card.get(k) is not None and old.get(k) is not None and card[k]!=old[k] for k in ('cpu','ram_gb'))
+    changed=any(card.get(k) is not None and old.get(k) is not None and card[k]!=old[k] for k in ('cpu','ram_gb','product_type','goggles_model'))
     flags=set(card.get('configuration_flags',[]))-set(old.get('configuration_flags',[]))
-    return changed or bool(flags & {'RAM_NOT_INSTALLED','OPTIONAL_CONFIGURATION','STORAGE_MISSING','POWER_ADAPTER_MISSING','DEFECTIVE'})
+    return changed or bool(flags & {'RAM_NOT_INSTALLED','OPTIONAL_CONFIGURATION','STORAGE_MISSING','POWER_ADAPTER_MISSING','DEFECTIVE','GOGGLES_MODEL_CONFLICT'})
 
 def due(c,record,cfg,at=None,card=None):
     at=at or datetime.now(timezone.utc)
@@ -86,7 +95,8 @@ def due(c,record,cfg,at=None,card=None):
     policy = price_policy(record, price)
     ceiling = policy['cpu_max_asking_eur']
     state = policy['deal_state']
-    low_priority = ceiling is None or state == 'ABOVE_HARD_LIMIT' or (price is not None and price > ceiling * 1.5)
+    ceiling = policy.get('product_max_asking_eur') if is_goggles(record) else ceiling
+    low_priority = (ceiling is None and not is_goggles(record)) or state == 'ABOVE_HARD_LIMIT' or (ceiling is not None and price is not None and price > ceiling * 1.5)
     if low_priority:
         hours = cfg.get('low_priority_recheck_hours', 24)
     elif state in WATCH_PRICES:
@@ -103,16 +113,20 @@ def priority(record, old=None):
     ceiling = policy['cpu_max_asking_eur']
     state = policy['deal_state']
     ratio = price / ceiling if price is not None and ceiling else float('inf')
-    undersized = hardware.get('ram_gb') is not None and hardware['ram_gb'] < minimum_ram()
+    undersized = not is_goggles(hardware) and hardware.get('ram_gb') is not None and hardware['ram_gb'] < minimum_ram()
+    if is_goggles(hardware):
+        maximum=policy.get('product_max_asking_eur')
+        ratio=price/maximum if price is not None and maximum else 1
+        ceiling=maximum
     if old and price_crossed(record, old):
         band = 0
-    elif state == 'WITHIN_CPU_TARGET' and not undersized:
+    elif state in {'WITHIN_CPU_TARGET','WATCH_MATCH','WITHIN_PRODUCT_TARGET'} and not undersized:
         band = 1
     elif state == 'NEGOTIATION_CANDIDATE' and not undersized:
         band = 2
     elif old and changed_specs(record, old):
         band = 3
-    elif state == 'ABOVE_CPU_TARGET' and ratio <= 1.5:
+    elif state in {'ABOVE_CPU_TARGET','ABOVE_PRODUCT_TARGET'} and ratio <= 1.5:
         band = 4
     elif ceiling is None and price is not None and price <= float(os.getenv('MAX_ASKING_PRICE_EUR', '175')):
         band = 5
@@ -125,11 +139,15 @@ def plan(c,discovered,tracked,cfg,at=None):
     at=at or datetime.now(timezone.utc);limit=int(cfg.get('max_details',5))
     fresh=[];known=[];deferred=0
     for ident,r in discovered.items():
+        if not tracking.enabled(r):continue
+        if is_goggles(r) and assess(r)['deal_state'] in {'CATEGORY_DISABLED','MODEL_FILTERED'}:continue
         old=tracked.get(ident)
         if r['classification']=='REJECTED' or (old and old['availability'] in DEAD): continue
         if old and not due(c,old,cfg,at,r): deferred+=1;continue
         (known if old else fresh).append((r,old))
     for ident,r in tracked.items():
+        if not tracking.enabled(r):continue
+        if is_goggles(r) and assess(r)['deal_state'] in {'CATEGORY_DISABLED','MODEL_FILTERED'}:continue
         if ident in discovered or r['classification']=='REJECTED' or r['availability'] in DEAD: continue
         if due(c,r,cfg,at): known.append((r,r))
         else: deferred+=1

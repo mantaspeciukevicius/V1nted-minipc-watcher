@@ -11,6 +11,10 @@ import xml.etree.ElementTree as ET
 
 UTC=timezone.utc
 ROOT=Path(os.getenv('STATE_DIR','/state'))
+from product_policy import assess as product_assessment, is_goggles, branded, parse as goggles_specs, DEAL_STATES, WATCH_STATES
+
+import tracking
+
 def now(): return datetime.now(UTC).isoformat()
 
 
@@ -53,7 +57,9 @@ def next_daily_report(at=None):
     return next_slot(at or datetime.now(UTC),{os.getenv('DAILY_REPORT_TIME','19:00')})
 
 def next_event(at):
-    check_at=next_run(at); summary_at=next_daily_report(at)
+    check_at=next_run(at)
+    if os.getenv('NOTIFY_MODE','deals_and_daily')=='deals_only': return check_at,True,False
+    summary_at=next_daily_report(at)
     due=min(check_at,summary_at,key=lambda d:d.astimezone(UTC))
     return due,check_at.astimezone(UTC)==due.astimezone(UTC),summary_at.astimezone(UTC)==due.astimezone(UTC)
 
@@ -189,7 +195,16 @@ def normalize(c,r,source):
         delivery_evidence=delivery_evidence,
         delivery_observed_at=stamp if delivery_evidence else None,
     )
-    result.update(assessment(cpu,converted,cls))
+    result['product_type']='mini_pc'
+    if branded(title):
+        goggles=goggles_specs(title,description,details=bool(trusted and fresh))
+        result.update(goggles)
+        result['risks']=[risk for risk in risks if risk not in configuration_flags]
+        result['risks'].extend(goggles['configuration_flags'])
+    elif (term := tracking.term_match(title)) and not __import__('browser_source').pc_candidate_hint(title):
+        result.update(product_type=tracking.CUSTOM, watch_term=term, cpu=None, ram_gb=None,
+                      classification='LIKELY_MATCH_UNVERIFIED', configuration_flags=[])
+    result.update(product_assessment(result))
     if not r.get('seller_country'): result['risks'].append('Seller country unverified')
     result['idle_power_w']=r.get('idle_power_w') if r.get('idle_power_source') else None
     result['idle_power_source']=r.get('idle_power_source')
@@ -210,9 +225,9 @@ def in_buyer_scope(r):
     return True
 
 def rank(r):
-    r.update(assessment(r.get('cpu'),r.get('asking_eur'),r['classification']))
+    r.update(product_assessment(r))
     p=r.get('cpu_reference',{})
-    return (r.get('deal_state')!='WITHIN_CPU_TARGET',r['availability'] in DEAD,not confirmed(r),-(r.get('below_target_eur') or 0),-(p.get('reference_performance_pct') or 0),r.get('idle_power_w') is None,r.get('idle_power_w') or 0,not r['cost_complete'],r['delivered_eur'] if r['delivered_eur'] is not None else float('inf'))
+    return (r.get('deal_state') not in DEAL_STATES,r['availability'] in DEAD,not confirmed(r),-(r.get('below_target_eur') or 0),-(p.get('reference_performance_pct') or 0),r.get('idle_power_w') is None,r.get('idle_power_w') or 0,not r['cost_complete'],r['delivered_eur'] if r['delivered_eur'] is not None else float('inf'))
 
 CONFIRMED_DELIVERY = {'DIRECT_LT_CONFIRMED', 'FORWARDER_CONFIRMED'}
 
@@ -272,15 +287,15 @@ def preserve_checkout(current, previous):
 
 def confirmed(r,at=None):
     at = at or datetime.now(UTC)
-    current_policy = assessment(r.get('cpu'), r.get('asking_eur'), r['classification'])
-    return (in_buyer_scope(r) and (r.get('ram_gb') or 0) >= minimum_ram()
+    current_policy = product_assessment(r)
+    return (in_buyer_scope(r) and (is_goggles(r) or (r.get('ram_gb') or 0) >= minimum_ram())
             and r['classification'] == 'VERIFIED_MATCH'
             and evidence_fresh(r.get('specs_observed_at') or r['observed_at'], at)
             and r['availability'] == 'AVAILABLE_CONFIRMED'
             and evidence_fresh(evidence_stamp(r, 'availability'), at)
             and r['delivery'] in CONFIRMED_DELIVERY
             and evidence_fresh(evidence_stamp(r, 'delivery'), at)
-            and current_policy['deal_state'] == 'WITHIN_CPU_TARGET')
+            and current_policy['deal_state'] in {'WITHIN_CPU_TARGET','WATCH_MATCH','WITHIN_PRODUCT_TARGET'})
 
 def merge_card(card, detail):
     merged = dict(detail)
@@ -288,14 +303,14 @@ def merge_card(card, detail):
     merged.update({key: card[key] for key in keys})
     flags = card.get('configuration_flags', [])
     conflict = any(card.get(key) is not None and detail.get(key) is not None and card[key] != detail[key]
-                   for key in ('cpu', 'ram_gb'))
-    merged['latest_card'] = {key: card.get(key) for key in ('title', 'cpu', 'ram_gb', 'observed_at', 'evidence_source')}
+                   for key in ('cpu', 'ram_gb','product_type','goggles_model'))
+    merged['latest_card'] = {key: card.get(key) for key in ('title', 'cpu', 'ram_gb','product_type','goggles_model', 'observed_at', 'evidence_source')}
     merged['configuration_flags'] = list(dict.fromkeys(
         detail.get('configuration_flags', []) + flags + (['CARD_SPECIFICATION_CONFLICT'] if conflict else [])))
     if card['classification'] == 'REJECTED':
         merged['classification'] = 'REJECTED'
     elif conflict or set(flags) & {'RAM_NOT_INSTALLED', 'OPTIONAL_CONFIGURATION', 'STORAGE_MISSING',
-                                  'POWER_ADAPTER_MISSING', 'MULTIPLE_CONFIGURATION_PRICES'}:
+                                  'POWER_ADAPTER_MISSING', 'MULTIPLE_CONFIGURATION_PRICES','GOGGLES_MODEL_CONFLICT'}:
         merged['classification'] = 'NEEDS_MANUAL_REVIEW'
         issue = 'Search card changes configuration claims; detail verification required'
         merged['risks'] = list(dict.fromkeys(detail.get('risks', []) + [issue]))
@@ -306,7 +321,7 @@ def merge_card(card, detail):
     merged['availability_observed_at'] = evidence_stamp(detail, 'availability')
     if merged['availability'] == 'AVAILABLE_CONFIRMED' and not evidence_fresh(merged['availability_observed_at'], at):
         merged.update(availability='UNKNOWN', availability_observed_at=None, availability_evidence=None)
-    merged.update(assessment(merged.get('cpu'), merged.get('asking_eur'), merged['classification']))
+    merged.update(product_assessment(merged))
     # Cards refresh the asking price. Only fresh matching checkout evidence can add costs.
     for key in ('delivery', 'delivery_observed_at', 'delivery_evidence', 'costs',
                 'cost_complete', 'delivered_eur', 'tier'):
@@ -371,8 +386,8 @@ def observe(c,r,run_id):
     elif prev and prev.get('last_price_decrease'): r['last_price_decrease']=prev['last_price_decrease']
     body=json.dumps(r,sort_keys=True); digest=hashlib.sha256(body.encode()).hexdigest()
     if c.execute('SELECT 1 FROM listing_observations WHERE digest=?',(digest,)).fetchone(): return 'NO_CHANGE',None
-    eligible = (
-        r.get('deal_state') in {'WITHIN_CPU_TARGET', 'NEGOTIATION_CANDIDATE'}
+    eligible = (tracking.enabled(r) and
+        r.get('deal_state') in DEAL_STATES
         and in_buyer_scope(r) and r['classification'] != 'REJECTED' and r['availability'] not in DEAD
     )
     event = 'NO_CHANGE'
@@ -380,8 +395,8 @@ def observe(c,r,run_id):
         if prev and prev['availability'] in DEAD and r['availability'] == 'AVAILABLE_CONFIRMED':
             event = 'RETURNED_TO_AVAILABLE'
         elif price_decreased:
-            if previous_price.get('deal_state') in {'ABOVE_CPU_TARGET', 'ABOVE_HARD_LIMIT'} and r['deal_state'] == 'WITHIN_CPU_TARGET':
-                event = 'CROSSED_CPU_TARGET'
+            if previous_price.get('deal_state') in WATCH_STATES and r['deal_state'] in {'WITHIN_CPU_TARGET','WITHIN_PRODUCT_TARGET'}:
+                event = 'CROSSED_PRODUCT_TARGET' if is_goggles(r) else 'CROSSED_CPU_TARGET'
             else:
                 event = 'DISPLAY_PRICE_DECREASE_UNVERIFIED' if price_basis(r) == 'MARKET_DISPLAY' else 'PRICE_DROP'
         else:
@@ -539,6 +554,10 @@ def _flush(c, *, part_limit=4):
         (time.time(), -1 if part_limit is None else part_limit),
     ).fetchall()
     for row in due:
+        if os.getenv('NOTIFY_MODE')=='deals_only':
+            item_event=c.execute("SELECT 1 FROM alerts_sent WHERE run_id=? AND event IN ('NEW_VERIFIED_MATCH','NEW_UNVERIFIED_CANDIDATE','PRICE_DROP','DISPLAY_PRICE_DECREASE_UNVERIFIED','RETURNED_TO_AVAILABLE','CROSSED_CPU_TARGET','CROSSED_PRODUCT_TARGET') LIMIT 1",(row['id'],)).fetchone()
+            if not item_event:
+                c.execute("UPDATE outbox SET state='LOCAL_ONLY',error='Suppressed by items-only notification preference' WHERE id=?",(row['id'],));c.commit();continue
         try:
             # Stable plain-text chunks; Telegram supports clickable raw URLs. Persist each confirmed part.
             metadata=c.execute('SELECT counts FROM search_runs WHERE id=?',(row['id'],)).fetchone()
@@ -574,12 +593,18 @@ def resource_snapshot():
     return result
 
 def check(kind='manual',slot=None):
+    token=tracking.CURRENT.set(tracking.DEFAULT)
+    try:return _check(kind,slot)
+    finally:tracking.CURRENT.reset(token)
+
+def _check(kind,slot):
     ROOT.mkdir(parents=True,exist_ok=True)
     with (ROOT/'execution.lock').open('a') as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: return {'state':'BUSY'}
         c=db(); run_id=str(uuid.uuid4()); start=now(); tick=time.monotonic(); usage_before=resource_snapshot()
         if slot and c.execute('SELECT 1 FROM search_runs WHERE slot=?',(slot,)).fetchone(): return {'state':'ALREADY_COMPLETED'}
+        tracking.CURRENT.set(tracking.load(c))
         try: records,statuses,files=sources(c)
         except Exception as e:
             records,files=[],[]
@@ -615,7 +640,7 @@ def check(kind='manual',slot=None):
                     if json.loads(old[0])['source'] != 'brave_index':
                         continue
                 e,p=observe(c,r,run_id)
-                if e in {'NEW_VERIFIED_MATCH','NEW_UNVERIFIED_CANDIDATE','PRICE_DROP','DISPLAY_PRICE_DECREASE_UNVERIFIED','RETURNED_TO_AVAILABLE','CROSSED_CPU_TARGET'}: events.append((r,e,p))
+                if e in {'NEW_VERIFIED_MATCH','NEW_UNVERIFIED_CANDIDATE','PRICE_DROP','DISPLAY_PRICE_DECREASE_UNVERIFIED','RETURNED_TO_AVAILABLE','CROSSED_CPU_TARGET','CROSSED_PRODUCT_TARGET'}: events.append((r,e,p))
             from search_quality import record_run
             quality_updates=record_run(c,statuses,records,known_ids)
             body,counts,outcome=report(run_id,kind,statuses,records,events)
@@ -633,8 +658,8 @@ def check(kind='manual',slot=None):
             c.execute('INSERT INTO search_runs VALUES(?,?,?,?,?,?,?,?,?)',(run_id,start,now(),kind,slot,outcome,json.dumps(counts),json.dumps(statuses),body))
             from notifications import notification_body
             outgoing=notification_body(body,events) if events or not lifecycle or os.getenv('NOTIFY_MODE')=='every_check' else lifecycle
-            if events and lifecycle: outgoing+='\n\n'+lifecycle
-            c.execute('INSERT INTO outbox(id,body,state) VALUES(?,?,?)',(run_id,outgoing,'PENDING' if health_events or should_notify(events) else 'LOCAL_ONLY'))
+            if events and lifecycle and os.getenv('NOTIFY_MODE')!='deals_only': outgoing+='\n\n'+lifecycle
+            c.execute('INSERT INTO outbox(id,body,state) VALUES(?,?,?)',(run_id,outgoing,'PENDING' if should_notify(events) or (health_events and os.getenv('NOTIFY_MODE')!='deals_only') else 'LOCAL_ONLY'))
         for p in files:
             target=ROOT/'processed'/f'{run_id}-{p.name}'; target.parent.mkdir(exist_ok=True); p.rename(target)
         flush(c)
@@ -643,6 +668,7 @@ def check(kind='manual',slot=None):
         return {'run_id':run_id,'outcome':outcome}
 
 def daily_summary(c,slot,preview=False):
+    if not preview and os.getenv('NOTIFY_MODE','deals_and_daily')=='deals_only': return {'state':'DISABLED'}
     key='daily-summary:'+slot.isoformat()
     if not preview and c.execute('SELECT 1 FROM search_runs WHERE slot=?',(key,)).fetchone(): return {'state':'ALREADY_COMPLETED'}
     end=slot.astimezone(UTC)
@@ -692,18 +718,18 @@ def watchlist(c,source='all'):
         from detail_policy import with_history
         r=with_history(c,json.loads(row[0]));market=r['id'].split(':')[0]
         if source!='all' and market!=source: continue
-        policy=assessment(r.get('cpu'),r.get('asking_eur'),r['classification'])
-        if policy['deal_state'] not in {'ABOVE_CPU_TARGET','ABOVE_HARD_LIMIT'} or r['availability'] in DEAD: continue
-        if r.get('ram_gb') is None or r['ram_gb']<__import__('cpu_policy').minimum_ram() or r['classification'] not in {'VERIFIED_MATCH','LIKELY_MATCH_UNVERIFIED'}: continue
+        policy=product_assessment(r)
+        if policy['deal_state'] not in WATCH_STATES or r['availability'] in DEAD: continue
+        if (not is_goggles(r) and (r.get('ram_gb') is None or r['ram_gb']<__import__('cpu_policy').minimum_ram())) or r['classification'] not in {'VERIFIED_MATCH','LIKELY_MATCH_UNVERIFIED'}: continue
         cfgpath=Path('/config')/('browser.json' if market=='vinted' else 'skelbiu.json')
         cfg=json.loads(cfgpath.read_text()) if cfgpath.exists() else {}
         last=last_attempt(c,r)
-        result.append(dict(id=r['id'],url=r['url'],cpu=r['cpu'],ram_gb=r['ram_gb'],asking_eur=r['asking_eur'],cpu_max_asking_eur=policy['cpu_max_asking_eur'],above_target_eur=round(-policy['below_target_eur'],2),last_detail_attempt=last.isoformat() if last else None,detail_eligible_after=(last+timedelta(hours=max(1,float(cfg.get('above_target_recheck_hours',6))))).isoformat() if last else None))
+        result.append(dict(id=r['id'],url=r['url'],cpu=r['cpu'],ram_gb=r['ram_gb'],asking_eur=r['asking_eur'],cpu_max_asking_eur=policy['cpu_max_asking_eur'],product_type=r.get('product_type','mini_pc'),goggles_model=r.get('goggles_model'),product_max_asking_eur=policy.get('product_max_asking_eur'),above_target_eur=round(-policy['below_target_eur'],2),last_detail_attempt=last.isoformat() if last else None,detail_eligible_after=(last+timedelta(hours=max(1,float(cfg.get('above_target_recheck_hours',6))))).isoformat() if last else None))
     return sorted(result,key=lambda r:r['above_target_eur'])
 
 def status(c):
     matches=[json.loads(r[0]) for r in c.execute('SELECT current_json FROM listings')]
-    return dict(failure_watch={row[0].split(':',1)[1]:json.loads(row[1]) for row in c.execute("SELECT key,value FROM app_settings WHERE key LIKE 'failure_watch:%'")},watchlist_count=len(watchlist(c)),database_health=c.execute('PRAGMA quick_check').fetchone()[0],next_scheduled=next_run().isoformat(),last_scheduled=dict(r) if (r:=c.execute("SELECT id,started,completed,outcome,slot FROM search_runs WHERE kind='scheduled' ORDER BY started DESC LIMIT 1").fetchone()) else None,last_run=dict(r) if (r:=c.execute('SELECT id,started,completed,outcome FROM search_runs ORDER BY started DESC LIMIT 1').fetchone()) else None,sources=[dict(r) for r in c.execute('SELECT * FROM source_health')],last_telegram_report=dict(r) if (r:=c.execute("SELECT id FROM outbox WHERE state='DELIVERED' ORDER BY rowid DESC LIMIT 1").fetchone()) else None,outbox=[dict(r) for r in c.execute('SELECT id,state,attempts,error FROM outbox WHERE state="PENDING"')],notification_mode=os.getenv('NOTIFY_MODE','deals_and_daily'),telegram_enabled=envbool('ENABLE_TELEGRAM'),next_daily_report=next_daily_report().isoformat(),confirmed_deals=sum(confirmed(r) for r in matches),unverified_candidates=sum(in_buyer_scope(r) and r['classification']!='REJECTED' and not confirmed(r) and r['availability'] not in DEAD for r in matches),monitoring=not (ROOT/'disabled').exists(),heartbeat=(ROOT/'heartbeat').read_text() if (ROOT/'heartbeat').exists() else None)
+    return dict(failure_watch={row[0].split(':',1)[1]:json.loads(row[1]) for row in c.execute("SELECT key,value FROM app_settings WHERE key LIKE 'failure_watch:%'")},watchlist_count=len(watchlist(c)),database_health=c.execute('PRAGMA quick_check').fetchone()[0],next_scheduled=next_run().isoformat(),last_scheduled=dict(r) if (r:=c.execute("SELECT id,started,completed,outcome,slot FROM search_runs WHERE kind='scheduled' ORDER BY started DESC LIMIT 1").fetchone()) else None,last_run=dict(r) if (r:=c.execute('SELECT id,started,completed,outcome FROM search_runs ORDER BY started DESC LIMIT 1').fetchone()) else None,sources=[dict(r) for r in c.execute('SELECT * FROM source_health')],last_telegram_report=dict(r) if (r:=c.execute("SELECT id FROM outbox WHERE state='DELIVERED' ORDER BY rowid DESC LIMIT 1").fetchone()) else None,outbox=[dict(r) for r in c.execute('SELECT id,state,attempts,error FROM outbox WHERE state="PENDING"')],notification_mode=os.getenv('NOTIFY_MODE','deals_and_daily'),telegram_enabled=envbool('ENABLE_TELEGRAM'),next_daily_report=None if os.getenv('NOTIFY_MODE')=='deals_only' else next_daily_report().isoformat(),confirmed_deals=sum(confirmed(r) for r in matches),unverified_candidates=sum(in_buyer_scope(r) and r['classification']!='REJECTED' and not confirmed(r) and r['availability'] not in DEAD for r in matches),monitoring=not (ROOT/'disabled').exists(),heartbeat=(ROOT/'heartbeat').read_text() if (ROOT/'heartbeat').exists() else None)
 
 def recover_hourly_gap(c,cursor,at):
     if (ROOT/'disabled').exists():
@@ -730,6 +756,44 @@ def recover_hourly_gap(c,cursor,at):
     print(json.dumps({'event':'missed_checks_coalesced',**recovery}),flush=True)
     return at
 
+def menu_connection():
+    path=Path(os.getenv('DATABASE_PATH', str(ROOT/'watcher.sqlite'))).resolve()
+    c=sqlite3.connect(path.as_uri()+'?mode=rw', uri=True, timeout=5)
+    c.row_factory=sqlite3.Row
+    return c
+
+def menu_reply(c, command):
+    token=tracking.CURRENT.set(tracking.load(c))
+    try:return _menu_reply(c, command)
+    finally:tracking.CURRENT.reset(token)
+
+def _menu_reply(c, command):
+    command, _, argument=command.partition(' ')
+    if command in {'tracking','settings','add','remove'}:
+        return tracking.edit(c,command,argument) if argument and command!='tracking' else tracking.view(tracking.current())
+    from notifications import compact_alert
+    from telegram_menu import COMMANDS
+    if command in {'start','help'}:
+        return 'Watcher menu\n'+'\n'.join('/'+key+' — '+value for key,value in COMMANDS.items())
+    if command=='status':
+        row=c.execute("SELECT completed,outcome FROM search_runs WHERE kind IN ('scheduled','manual','recovery') ORDER BY completed DESC LIMIT 1").fetchone()
+        last=(datetime.fromisoformat(row['completed']).astimezone(zone()).isoformat(timespec='minutes')+' · '+row['outcome']) if row else 'No checks yet'
+        return ('Watcher: '+('paused' if (ROOT/'disabled').exists() else 'enabled')+
+                '\nLast check: '+last+'\nNext scheduled: '+next_run().isoformat(timespec='minutes'))
+    now_at=datetime.now(UTC)
+    results=[]
+    for row in c.execute('SELECT current_json FROM listings ORDER BY last_seen DESC,id'):
+        r=json.loads(row[0]); goggles=is_goggles(r)
+        if not tracking.enabled(r):continue
+        if (command=='pcs' and r.get('product_type','mini_pc')!='mini_pc') or (command=='goggles' and not goggles):continue
+        if not in_buyer_scope(r) or r.get('availability') in DEAD:continue
+        if not evidence_fresh(evidence_stamp(r,'specs'),now_at):continue
+        if product_assessment(r)['deal_state'] not in DEAL_STATES:continue
+        if not evidence_fresh(evidence_stamp(r,'availability'),now_at):r['availability']='UNKNOWN'
+        results.append(compact_alert(r,'LISTED').replace(' · New · ',' · '))
+        if len(results)==5:break
+    return '\n\n'.join(results) if results else 'No recent matching items in this category.'
+
 def daemon():
     # One scheduler leader per persistent state volume, even if a second container is started.
     leader=(ROOT/'scheduler.lock').open('a'); fcntl.flock(leader,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -739,6 +803,9 @@ def daemon():
     if cursor<datetime.now(UTC)-timedelta(days=7):
         c.execute("INSERT OR REPLACE INTO app_settings VALUES('older_missed_gap',?)",(json.dumps({'from':cursor.isoformat(),'to':now()}),)); c.commit(); cursor=datetime.now(UTC)-timedelta(days=7)
     cursor=recover_hourly_gap(c,cursor,datetime.now(UTC))
+    from threading import Thread
+    from telegram_menu import worker
+    Thread(target=worker, args=(menu_connection, menu_reply), daemon=True).start()
     maintenance=None
     while True:
         at=datetime.now(UTC); (ROOT/'heartbeat').write_text(at.isoformat())
@@ -769,7 +836,7 @@ def daemon():
         time.sleep(15)
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument('command',choices=['daemon','check','status','matches','reports','history','backup','rates','retry','enable','disable','browser-resume','health','verification-template','cleanup','watchlist','search-stats','preview-daily']); p.add_argument('--source',choices=['all','vinted','skelbiu'],default='all'); p.add_argument('--id'); p.add_argument('--at',help='Timezone-aware daily preview boundary'); p.add_argument('--dry-run',action='store_true'); args=p.parse_args(); os.environ['CHECK_SOURCE']=args.source
+    p=argparse.ArgumentParser(); p.add_argument('command',choices=['daemon','check','status','matches','reports','history','backup','rates','retry','enable','disable','browser-resume','health','verification-template','cleanup','watchlist','search-stats','preview-daily','goggles']); p.add_argument('--source',choices=['all','vinted','skelbiu'],default='all'); p.add_argument('--id'); p.add_argument('--at',help='Timezone-aware daily preview boundary'); p.add_argument('--dry-run',action='store_true'); args=p.parse_args(); os.environ['CHECK_SOURCE']=args.source
     if args.dry_run:
         if args.command!='check': p.error('--dry-run only applies to check')
         with tempfile.TemporaryDirectory() as tmp:
@@ -787,9 +854,10 @@ def main():
         return
     c=db()
     if args.command=='status': print(json.dumps(status(c),indent=2))
-    elif args.command=='matches':
+    elif args.command in {'matches','goggles'}:
         matches=[json.loads(r[0]) for r in c.execute('SELECT current_json FROM listings')]
         matches=[r for r in matches if (os.getenv('CHECK_SOURCE','all')=='all' or r['id'].startswith(os.environ['CHECK_SOURCE']+':')) and in_buyer_scope(r) and r['classification']!='REJECTED' and r['availability'] not in DEAD]
+        if args.command=='goggles': matches=[r for r in matches if is_goggles(r)]
         matches.sort(key=rank)
         print(json.dumps(matches,indent=2))
     elif args.command=='watchlist': print(json.dumps(watchlist(c,args.source),indent=2))

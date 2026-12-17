@@ -3,6 +3,7 @@ import os,re
 from datetime import datetime,timezone
 from decimal import Decimal,InvalidOperation
 from cpu_policy import assessment
+from product_policy import is_goggles,assess as product_assessment
 
 LABELS={'NEW_VERIFIED_MATCH':'NEW CANDIDATE','NEW_UNVERIFIED_CANDIDATE':'NEW CANDIDATE','PRICE_DROP':'PRICE DROP','DISPLAY_PRICE_DECREASE_UNVERIFIED':'DISPLAYED PRICE DROP','CROSSED_CPU_TARGET':'CPU PRICE TARGET CROSSED','RETURNED_TO_AVAILABLE':'AVAILABILITY CHANGED'}
 FLAGS={'RAM_NOT_INSTALLED':'installed RAM missing','OPTIONAL_CONFIGURATION':'optional configuration/upgrade','STORAGE_MISSING':'storage missing','POWER_ADAPTER_MISSING':'power adapter missing','DEFECTIVE':'reported defect','MULTIPLE_CONFIGURATION_PRICES':'configuration price unclear','CARD_SPECIFICATION_CONFLICT':'search card conflicts with prior details'}
@@ -56,6 +57,8 @@ def comparable_prices(current, previous):
 
 
 def format_alert(r,event,previous=None,at=None):
+    if r.get('product_type')=='keyword_watch':return compact_alert(r,event,previous)
+    if is_goggles(r):return format_goggles_alert(r,event,previous,at)
     at=at or datetime.now(timezone.utc)
     policy=assessment(r.get('cpu'),r.get('asking_eur'),r.get('classification','NEEDS_MANUAL_REVIEW'))
     stamp=r.get('specs_observed_at') or (r.get('observed_at') if r.get('details_confirmed') else None)
@@ -107,11 +110,23 @@ def format_alert(r,event,previous=None,at=None):
     lines.append('Link: '+str(r.get('url') or 'UNKNOWN'))
     return '\n'.join(lines)
 
+def compact_alert(r,event,previous=None):
+    """Four content lines per found item; diagnostics stay in the local report."""
+    market=r.get('marketplace') or r.get('id','unknown:').split(':')[0]
+    amount=r.get('asking_eur');currency='EUR'
+    if amount is None:amount=r.get('price');currency=r.get('currency','EUR')
+    price=money(amount,currency)+' asking' if amount is not None else 'Price not stated'
+    if r.get('deal_state')=='NEGOTIATION_CANDIDATE':
+        target=product_assessment(r).get('cpu_max_asking_eur')
+        if target is not None:price+=' (above '+money(target)+' target)'
+    label={'PRICE_DROP':'Price drop','DISPLAY_PRICE_DECREASE_UNVERIFIED':'Displayed price down','CROSSED_CPU_TARGET':'Price target reached','CROSSED_PRODUCT_TARGET':'Price target reached','RETURNED_TO_AVAILABLE':'Available again'}.get(event,'New')
+    availability=r.get('availability','UNKNOWN')
+    status='availability unverified' if availability in {'UNKNOWN','ACCESS_BLOCKED'} else availability.lower().replace('_',' ')
+    return '\n'.join([short(r.get('title'),100),price,f'{market.title()}.lt · {label} · {status}',short(r.get('url'),600)])
+
 def notification_body(report,events):
-    if not events: return report
-    body='\n\n'.join(format_alert(r,event,old) for r,event,old in events)
-    failures=[line for line in report.splitlines() if line.startswith('Source ') and any(state in line for state in ('FAILURE','BLOCKED','RATE_LIMIT','LOGIN_REQUIRED','UNAVAILABLE','PARTIAL_CHECK'))]
-    return body+('\n\nSource limitations:\n'+'\n'.join(failures) if failures else '')
+    if not events:return report
+    return '\n\n'.join(compact_alert(r,event,old) for r,event,old in events)
 
 def utf16_units(text): return len(text.encode('utf-16-le'))//2
 
@@ -128,3 +143,23 @@ def message_chunks(text,limit=3500):
             current+=char;units+=size
     if current: chunks.append(current)
     return chunks or ['']
+
+
+def format_goggles_alert(r,event,previous=None,at=None):
+    at=at or datetime.now(timezone.utc);policy=product_assessment(r)
+    label='PRICE TARGET CROSSED' if event=='CROSSED_PRODUCT_TARGET' else LABELS.get(event,event.replace('_',' '))
+    stamp=r.get('specs_observed_at');market=r.get('marketplace') or r['id'].split(':')[0]
+    lines=['SKYZONE FPV WATCHER — '+label,short(r.get('title')),f'Marketplace: {market.title()}.lt',f'Model: {r.get("goggles_model") or "UNKNOWN — verify model"}',f'Asking: {money(r.get("asking_eur"))}']
+    if r.get('currency','EUR')!='EUR':lines.append('Shown asking currency: '+money(r.get('price'),r['currency']))
+    maximum=policy.get('product_max_asking_eur');lines.append('Price policy: no ceiling configured; discovery alert, not a value assessment.' if maximum is None else 'Goggles asking-price maximum: '+money(maximum))
+    history=[]
+    for key,label in [('original_asking_price','First observed'),('lowest_asking_price','Lowest observed')]:
+        if r.get(key) is not None:history.append(label+' '+money(r[key],r.get('currency','EUR')))
+    if history:lines.append('Price history: '+'; '.join(history))
+    if comparable_prices(r,previous) and Decimal(str(previous['price']))>Decimal(str(r['price'])):lines.append('Observed decrease: '+money(Decimal(str(previous['price']))-Decimal(str(r['price'])),r.get('currency','EUR')))
+    if price_basis(r)=='MARKET_DISPLAY':lines.append('Vinted market display; original seller currency and seller-price changes unverified.')
+    lines += [f'Condition: {short(r.get("condition"),80)}',f'Availability: {r.get("availability","UNKNOWN")} | Delivery: {r.get("delivery","UNKNOWN")}',f'Classification: {r.get("classification","UNKNOWN")}', 'Specs evidence: '+(short(stamp,60)+' — '+age_text(evidence_age(stamp,at))+' at alert creation' if stamp else 'detail page not checked')]
+    if r.get('cost_complete') and r.get('delivered_eur') is not None:lines.append('Delivered estimate: '+money(r['delivered_eur']))
+    else:lines.append('Delivered cost: incomplete; unknown fees/shipping are not zero.')
+    lines.append('Needs checking: exact model/revision; lens and display condition; included receiver, antennas and power accessories; item-specific delivery.')
+    lines.append('Link: '+str(r.get('url') or 'UNKNOWN'));return '\n'.join(lines)

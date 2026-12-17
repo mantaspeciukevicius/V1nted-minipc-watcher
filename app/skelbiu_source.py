@@ -33,13 +33,14 @@ def detail_raw(url,title,description,price_text,location='',header=''):
     raw=dict(url=url,title=title,description=description,price=price,currency=currency or 'EUR',country='LT',seller_country=None,seller_location=location or None,availability=state,availability_evidence='Explicit listing header state',delivery=delivery,delivery_evidence=delivery_evidence,storage=storage[0] if len(set(storage))==1 else 'UNKNOWN',warranty=warranty[0] if warranty else 'UNKNOWN',power_adapter=adapter,evidence_source=url+' (rendered classified details)',details_confirmed=True,condition=condition[1] if condition else 'UNKNOWN',refreshed_at=updated[0] if updated else None)
     return raw
 
-def search_plan(cfg,c):
+def search_plan(cfg,c,config_dir=None):
     terms=cfg.get('rotating_queries',['mini-pc','nipogi','ni-po-gi','5600u','5500u','beelink','gmktec','nuc','mini-kompiuteris','n95','n97','n150','5300u','4300u','7330u','7430u','5700u','minisforum','geekom','chuwi','lenovo-tiny','hp-mini','dell-micro','n200','n250','n300','n305','n350','n355','5425u','4500u','4600u','5625u','7520u','7530u','5800u','5825u'])
     from search_quality import choose_terms
+    from product_policy import search_terms
     frequent=cfg.get('frequent_queries',['n100'])
     terms=[t for t in terms if t.casefold() not in {x.casefold() for x in frequent}]
     selected=choose_terms(c,'skelbiu',terms,2,cfg,'skelbiu_rotation')
-    return list(dict.fromkeys(frequent+selected))[:4]
+    return search_terms(list(dict.fromkeys(frequent+selected))[:3],config_dir)
 
 def empty_search(text):
     return bool(re.search(r'Pagal Jūsų paiešką nieko neradome|Visi skelbimai\s*\(\s*0\s*\)|skelbimų nėra',text,re.I))
@@ -107,7 +108,7 @@ def collect(root,normalize,c,config_dir=Path('/config')):
     with display(),sync_playwright() as p:
         browser=p.chromium.launch(headless=False,executable_path=__import__('os').getenv('BROWSER_EXECUTABLE')); page=browser.new_page()
         try:
-            queries=search_plan(cfg,c)
+            queries=search_plan(cfg,c,config_dir)
             # Discovery gets the first detail slots; one old candidate is rechecked afterward.
             for term in queries:
                 active_search_term=term;query_tick=time.monotonic();query_ids=set();query_raw_ids=set();duplicate_count=0
