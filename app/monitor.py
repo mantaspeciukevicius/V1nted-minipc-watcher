@@ -805,7 +805,7 @@ def daemon():
     cursor=recover_hourly_gap(c,cursor,datetime.now(UTC))
     from threading import Thread
     from telegram_menu import worker
-    Thread(target=worker, args=(menu_connection, menu_reply), daemon=True).start()
+    Thread(target=worker, args=(menu_connection, menu_reply, check), daemon=True).start()
     maintenance=None
     while True:
         at=datetime.now(UTC); (ROOT/'heartbeat').write_text(at.isoformat())

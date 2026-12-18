@@ -2,6 +2,7 @@
 import json
 import os
 import time
+from threading import Thread
 from urllib.request import Request, urlopen
 
 COMMANDS = {
@@ -12,6 +13,7 @@ COMMANDS = {
     'matches': 'Latest matching items',
     'pcs': 'Mini PC matches',
     'goggles': 'Skyzone goggles matches',
+    'check': 'Run a marketplace check now',
     'status': 'Tracker health and next check',
     'help': 'Show menu commands',
 }
@@ -53,7 +55,29 @@ def register(chat_id):
         raise RuntimeError('Menu verification failed')
     return username
 
-def worker(connect, reply):
+def manual_check_reply(run_check):
+    try:
+        result = run_check()
+    except Exception as exc:
+        print('Telegram manual check failed: ' + type(exc).__name__, flush=True)
+        return 'The manual check failed. See /status for the last completed check.'
+    if result.get('state') == 'BUSY':
+        return 'A marketplace check is already running.'
+    return 'Manual check finished: ' + result['outcome'].replace('_', ' ').lower() + '.'
+
+
+def send_reply(chat_id, body):
+    api('sendMessage', chat_id=chat_id, text=body, link_preview_options={'is_disabled': True})
+
+
+def run_and_report_check(chat_id, run_check):
+    try:
+        send_reply(chat_id, manual_check_reply(run_check))
+    except Exception as exc:
+        print('Telegram manual check reply unavailable: ' + type(exc).__name__, flush=True)
+
+
+def worker(connect, reply, run_check):
     chat_id = os.getenv('TELEGRAM_CHAT_ID','')
     if os.getenv('ENABLE_TELEGRAM','').lower() != 'true' or not chat_id.isascii() or not chat_id.isdecimal() or not os.getenv('TELEGRAM_BOT_TOKEN'):
         return
@@ -70,13 +94,20 @@ def worker(connect, reply):
             for update in updates:
                 offset = update['update_id'] + 1
                 command = authorized_command(update, chat_id, username)
-                if command:
+                if command == 'check':
+                    if manual_run is not None and manual_run.is_alive():
+                        send_reply(chat_id, 'A manual check is already running.')
+                    else:
+                        send_reply(chat_id, 'Running a marketplace check now.')
+                        manual_run = Thread(target=run_and_report_check, args=(chat_id, run_check), daemon=True)
+                        manual_run.start()
+                elif command:
                     c = connect()
                     try:
                         body = reply(c, command)
                     finally:
                         c.close()
-                    api('sendMessage', chat_id=chat_id, text=body, link_preview_options={'is_disabled':True})
+                    send_reply(chat_id, body)
             failed = False
         except Exception as exc:
             if not failed:

@@ -22,3 +22,9 @@ class MenuTests(unittest.TestCase):
         with patch('telegram_menu.api',return_value={'url':'existing'}) as call:
             with self.assertRaises(RuntimeError):register(42)
         call.assert_called_once_with('getWebhookInfo')
+
+    def test_on_demand_check_authorized_and_reports_busy(self):
+        from telegram_menu import manual_check_reply
+        self.assertEqual(authorized_command(self.message(text='/check'), 42, 'WatchBot'), 'check')
+        self.assertEqual(manual_check_reply(lambda: {'state': 'BUSY'}), 'A marketplace check is already running.')
+        self.assertIn('partial check', manual_check_reply(lambda: {'outcome': 'PARTIAL_CHECK'}))

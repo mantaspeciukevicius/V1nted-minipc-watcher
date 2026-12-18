@@ -222,7 +222,7 @@ evidence and source diagnostics remain in local reports, not the item message.
 Unknown availability is labelled; an asking price is not a delivered total.
 
 The private Telegram chat has a **Menu** button with `/matches`, `/pcs`,
-`/goggles`, `/status`, and `/help`. Listing commands show up to five recent
+`/goggles`, `/status`, `/check`, and `/help`. Use `/check` to scan both marketplaces immediately without shifting the schedule. Listing commands show up to five recent
 matches in the four-line format, from the stored evidence. Only commands from
 the configured private chat receive replies. The menu does not trigger searches
 or change scheduled alerts. It requires a dedicated watcher bot with no webhook.
