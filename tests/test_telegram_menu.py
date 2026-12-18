@@ -28,3 +28,30 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(authorized_command(self.message(text='/check'), 42, 'WatchBot'), 'check')
         self.assertEqual(manual_check_reply(lambda: {'state': 'BUSY'}), 'A marketplace check is already running.')
         self.assertIn('partial check', manual_check_reply(lambda: {'outcome': 'PARTIAL_CHECK'}))
+
+    def test_worker_starts_first_check_and_handles_repeat(self):
+        from telegram_menu import worker
+
+        class EndPolling(BaseException):
+            pass
+
+        updates = [
+            dict(self.message(text='/check'), update_id=1),
+            dict(self.message(text='/check'), update_id=2),
+        ]
+        with patch.dict('os.environ', {
+            'ENABLE_TELEGRAM': 'true', 'TELEGRAM_CHAT_ID': '42',
+            'TELEGRAM_BOT_TOKEN': 'test-token',
+        }), patch('telegram_menu.register', return_value='WatchBot'), \
+             patch('telegram_menu.api', side_effect=[updates, EndPolling]), \
+             patch('telegram_menu.Thread') as thread, \
+             patch('telegram_menu.send_reply') as reply:
+            thread.return_value.is_alive.return_value = True
+            with self.assertRaises(EndPolling):
+                worker(None, None, lambda: {'outcome': 'AUTHORIZED_BROWSER_CHECK'})
+
+        thread.return_value.start.assert_called_once_with()
+        self.assertEqual([call.args[1] for call in reply.call_args_list], [
+            'Running a marketplace check now.',
+            'A manual check is already running.',
+        ])

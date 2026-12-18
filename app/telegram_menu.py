@@ -85,6 +85,7 @@ def worker(connect, reply, run_check):
     offset = 0
     username = None
     failed = False
+    manual_run = None
     while True:
         try:
             if username is None:
