@@ -110,8 +110,40 @@ def format_alert(r,event,previous=None,at=None):
     lines.append('Link: '+str(r.get('url') or 'UNKNOWN'))
     return '\n'.join(lines)
 
+# Official Skyzone goggles collection, checked 2026-12-20.
+# https://www.skyzonefpv.com/collections/goggles
+SKYZONE_STORE_USD = {
+    'SKY04X PRO': 548,
+    'SKY04O PRO': 477,
+    'SKY02O': 423,
+    'COBRA X V4': 292,
+    'COBRA SD': 219,
+}
+
+
+def skyzone_store_price(r):
+    model = r.get('goggles_model')
+    if model == 'COBRA X' and re.search(r'\bcobra[ -]*x[ -]*v(?:ersion[ -]*)?4\b', r.get('title') or '', re.I):
+        model = 'COBRA X V4'
+    return SKYZONE_STORE_USD.get(model)
+
+
+def skyzone_price_comparison(r):
+    usd = skyzone_store_price(r)
+    if usd is None:
+        return 'Skyzone new price unavailable for this model/revision'
+    line = f'Skyzone new: ${usd}'
+    new_eur = r.get('skyzone_store_eur')
+    asking = r.get('asking_eur')
+    if new_eur:
+        line += f' (~€{new_eur:.0f})'
+        if asking is not None:
+            line += f' · {asking / new_eur:.0%} of new'
+    return line + ' before fees'
+
+
 def compact_alert(r,event,previous=None):
-    """Four content lines per found item; diagnostics stay in the local report."""
+    """Up to five content lines per found item; diagnostics stay in the local report."""
     market=r.get('marketplace') or r.get('id','unknown:').split(':')[0]
     amount=r.get('asking_eur');currency='EUR'
     if amount is None:amount=r.get('price');currency=r.get('currency','EUR')
@@ -122,7 +154,11 @@ def compact_alert(r,event,previous=None):
     label={'PRICE_DROP':'Price drop','DISPLAY_PRICE_DECREASE_UNVERIFIED':'Displayed price down','CROSSED_CPU_TARGET':'Price target reached','CROSSED_PRODUCT_TARGET':'Price target reached','RETURNED_TO_AVAILABLE':'Available again'}.get(event,'New')
     availability=r.get('availability','UNKNOWN')
     status='availability unverified' if availability in {'UNKNOWN','ACCESS_BLOCKED'} else availability.lower().replace('_',' ')
-    return '\n'.join([short(r.get('title'),100),price,f'{market.title()}.lt · {label} · {status}',short(r.get('url'),600)])
+    lines = [short(r.get('title'),100), price]
+    if is_goggles(r):
+        lines.append(skyzone_price_comparison(r))
+    lines.extend([f'{market.title()}.lt · {label} · {status}', short(r.get('url'),600)])
+    return '\n'.join(lines)
 
 def notification_body(report,events):
     if not events:return report

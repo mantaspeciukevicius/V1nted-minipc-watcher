@@ -63,7 +63,16 @@ def manual_check_reply(run_check):
         return 'The manual check failed. See /status for the last completed check.'
     if result.get('state') == 'BUSY':
         return 'A marketplace check is already running.'
-    return 'Manual check finished: ' + result['outcome'].replace('_', ' ').lower() + '.'
+    lines = [
+        'Marketplace check finished.',
+        f"New candidates found: {result['new_candidates']}",
+        f"Recent matches: {result['recent_matches']} ({result['confirmed_available']} confirmed available)",
+    ]
+    if result['outcome'] != 'AUTHORIZED_BROWSER_CHECK':
+        lines.append('Scan status: ' + result['outcome'].replace('_', ' ').lower())
+    if result['recent_matches']:
+        lines.append('See /matches for listings.')
+    return '\n'.join(lines)
 
 
 def send_reply(chat_id, body):

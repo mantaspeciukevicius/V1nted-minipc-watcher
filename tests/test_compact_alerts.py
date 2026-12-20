@@ -4,11 +4,11 @@ from notifications import compact_alert,notification_body
 class CompactAlerts(unittest.TestCase):
  def row(self,**kw):
   r=dict(id='skelbiu:900001',marketplace='skelbiu',title='Skyzone SKY04X Pro FPV goggles',asking_eur=450,price=450,currency='EUR',availability='UNKNOWN',url='https://www.skelbiu.lt/skelbimai/synthetic-900001.html',product_type='fpv_goggles');r.update(kw);return r
- def test_goggles_four_lines(self):
-  text=compact_alert(self.row(),'NEW_UNVERIFIED_CANDIDATE');self.assertEqual(len(text.splitlines()),4);self.assertIn('450.00',text);self.assertIn('Skyzone',text);self.assertIn(self.row()['url'],text)
+ def test_goggles_five_lines(self):
+  text=compact_alert(self.row(),'NEW_UNVERIFIED_CANDIDATE');self.assertEqual(len(text.splitlines()),5);self.assertIn('450.00',text);self.assertIn('Skyzone',text);self.assertIn(self.row()['url'],text)
  def test_pc_four_lines(self):
   text=compact_alert(self.row(product_type='mini_pc',title='Mini PC N100 12GB',cpu='N100'),'NEW_UNVERIFIED_CANDIDATE');self.assertEqual(len(text.splitlines()),4);self.assertIn('Mini PC N100',text)
- def test_multiline_titles_cannot_expand_message(self):self.assertEqual(len(compact_alert(self.row(title='Skyzone\n\nSKY04X\nPro'),'NEW_UNVERIFIED_CANDIDATE').splitlines()),4)
+ def test_multiline_titles_cannot_expand_message(self):self.assertEqual(len(compact_alert(self.row(title='Skyzone\n\nSKY04X\nPro'),'NEW_UNVERIFIED_CANDIDATE').splitlines()),5)
  def test_multiple_items_each_at_most_five_lines(self):
   body=notification_body('long local diagnostics',[(self.row(),'NEW_UNVERIFIED_CANDIDATE',None)]*7);self.assertEqual(len(body.split('\n\n')),7);self.assertTrue(all(len(item.splitlines())<=5 for item in body.split('\n\n')))
  def test_unknown_availability_is_explicit(self):self.assertIn('availability unverified',compact_alert(self.row(),'NEW_UNVERIFIED_CANDIDATE'))

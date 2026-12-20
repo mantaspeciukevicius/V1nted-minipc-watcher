@@ -53,13 +53,13 @@ class SkyzoneTests(unittest.TestCase):
   r=self.row(description='SKY04L or SKY04O');self.assertIsNone(r['goggles_model']);self.assertEqual(r['classification'],'NEEDS_MANUAL_REVIEW')
  def test_candidate_hint_accepts_both_categories(self):self.assertTrue(candidate_hint('Skyzone SKY04X PRO FPV goggles'));self.assertTrue(candidate_hint('Mini PC N100 12GB'))
  def test_candidate_hint_rejects_accessory(self):self.assertFalse(candidate_hint('Skyzone SKY04X receiver module'))
- def test_skyzone_search_precedes_pc_queries(self):self.assertEqual(search_terms(['N100','N97'],self.config),['skyzone','N100','N97'])
- def test_search_deduplicates_case(self):self.assertEqual(search_terms(['Skyzone','N100'],self.config),['skyzone','N100'])
- def test_disabled_searches_leave_pc_queries(self):self.write_policy(enabled=False);self.assertEqual(search_terms(['N100'],self.config),['N100'])
+ def test_skyzone_search_precedes_pc_queries(self):self.assertEqual(search_terms(['N100','N97'],self.config),['skyzone','Mobula6','Mobula7','N100','N97'])
+ def test_search_deduplicates_case(self):self.assertEqual(search_terms(['Skyzone','N100'],self.config),['skyzone','Mobula6','Mobula7','N100'])
+ def test_disabled_searches_leave_pc_queries(self):self.write_policy(enabled=False);self.assertEqual(search_terms(['N100'],self.config),['Mobula6','Mobula7','N100'])
  def test_skelbiu_search_preserves_cpu_and_rotating_slots(self):
-  terms=search_plan({'rotating_queries':['beelink','5500u'],'frequent_queries':['n100']},self.c,self.config);self.assertEqual(terms,['skyzone','n100','beelink','5500u'])
+  terms=search_plan({'rotating_queries':['beelink','5500u'],'frequent_queries':['n100']},self.c,self.config);self.assertEqual(terms,['skyzone','Mobula6','Mobula7','n100','beelink','5500u'])
  def test_legacy_config_without_skyzone_remains_unchanged(self):
-  empty=self.root/'empty';empty.mkdir();self.assertEqual(search_terms(['N100'],empty),['N100'])
+  empty=self.root/'empty';empty.mkdir();self.assertEqual(search_terms(['N100'],empty),['Mobula6','Mobula7','N100'])
  def test_first_discovery_alert(self):self.assertEqual(m.observe(self.c,self.row(),'first')[0],'NEW_UNVERIFIED_CANDIDATE')
  def test_no_repeat_when_unchanged(self):m.observe(self.c,self.row(),'first');self.assertEqual(m.observe(self.c,self.row(observed_at=(self.at+timedelta(seconds=1)).isoformat()),'second')[0],'NO_CHANGE')
  def test_refreshed_ad_no_duplicate_new_event(self):m.observe(self.c,self.row(),'first');self.assertEqual(m.observe(self.c,self.row(refreshed_at='today',observed_at=(self.at+timedelta(seconds=1)).isoformat()),'refresh')[0],'NO_CHANGE')

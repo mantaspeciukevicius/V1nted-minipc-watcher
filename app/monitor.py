@@ -196,11 +196,17 @@ def normalize(c,r,source):
         delivery_observed_at=stamp if delivery_evidence else None,
     )
     result['product_type']='mini_pc'
-    if branded(title):
+    if branded(title) and not tracking.mobula_model(title):
         goggles=goggles_specs(title,description,details=bool(trusted and fresh))
         result.update(goggles)
         result['risks']=[risk for risk in risks if risk not in configuration_flags]
         result['risks'].extend(goggles['configuration_flags'])
+    elif (model := tracking.mobula_model(title)):
+        result.update(
+            product_type=tracking.MOBULA, model=model, cpu=None, ram_gb=None,
+            classification='LIKELY_MATCH_UNVERIFIED' if tracking.mobula_candidate(title, description) else 'REJECTED',
+            configuration_flags=[],
+        )
     elif (term := tracking.term_match(title)) and not __import__('browser_source').pc_candidate_hint(title):
         result.update(product_type=tracking.CUSTOM, watch_term=term, cpu=None, ram_gb=None,
                       classification='LIKELY_MATCH_UNVERIFIED', configuration_flags=[])
@@ -657,15 +663,23 @@ def _check(kind,slot):
             counts['marketplaces']={name:{'observations':sum(r['id'].startswith(name+':') for r in records),'new_candidates':sum(r['id'].startswith(name+':') and e.startswith('NEW_') for r,e,p in events)} for name in ('vinted','skelbiu')}
             c.execute('INSERT INTO search_runs VALUES(?,?,?,?,?,?,?,?,?)',(run_id,start,now(),kind,slot,outcome,json.dumps(counts),json.dumps(statuses),body))
             from notifications import notification_body
-            outgoing=notification_body(body,events) if events or not lifecycle or os.getenv('NOTIFY_MODE')=='every_check' else lifecycle
+            outgoing=notification_body(body,[(with_skyzone_store_price(c,r),event,old) for r,event,old in events]) if events or not lifecycle or os.getenv('NOTIFY_MODE')=='every_check' else lifecycle
             if events and lifecycle and os.getenv('NOTIFY_MODE')!='deals_only': outgoing+='\n\n'+lifecycle
             c.execute('INSERT INTO outbox(id,body,state) VALUES(?,?,?)',(run_id,outgoing,'PENDING' if should_notify(events) or (health_events and os.getenv('NOTIFY_MODE')!='deals_only') else 'LOCAL_ONLY'))
         for p in files:
             target=ROOT/'processed'/f'{run_id}-{p.name}'; target.parent.mkdir(exist_ok=True); p.rename(target)
         flush(c)
         print(body,flush=True)
+        result = {'run_id': run_id, 'outcome': outcome}
+        if kind == 'manual':
+            matches = menu_matches(c)
+            result.update(
+                new_candidates=sum(m['new_candidates'] for m in counts['marketplaces'].values()),
+                recent_matches=len(matches),
+                confirmed_available=sum(r['availability'] == 'AVAILABLE_CONFIRMED' for r in matches),
+            )
         c.close()
-        return {'run_id':run_id,'outcome':outcome}
+        return result
 
 def daily_summary(c,slot,preview=False):
     if not preview and os.getenv('NOTIFY_MODE','deals_and_daily')=='deals_only': return {'state':'DISABLED'}
@@ -780,6 +794,24 @@ def _menu_reply(c, command):
         last=(datetime.fromisoformat(row['completed']).astimezone(zone()).isoformat(timespec='minutes')+' · '+row['outcome']) if row else 'No checks yet'
         return ('Watcher: '+('paused' if (ROOT/'disabled').exists() else 'enabled')+
                 '\nLast check: '+last+'\nNext scheduled: '+next_run().isoformat(timespec='minutes'))
+    results = [
+        compact_alert(with_skyzone_store_price(c,r), 'LISTED').replace(' · New · ', ' · ')
+        for r in menu_matches(c, command, limit=5)
+    ]
+    return '\n\n'.join(results) if results else 'No recent matching items in this category.'
+
+
+def with_skyzone_store_price(c, record):
+    from notifications import skyzone_store_price
+
+    usd = skyzone_store_price(record) if is_goggles(record) else None
+    if usd is None:
+        return record
+    amount, _ = eur(c, usd, 'USD')
+    return dict(record, skyzone_store_eur=amount)
+
+
+def menu_matches(c, command='matches', limit=None):
     now_at=datetime.now(UTC)
     results=[]
     for row in c.execute('SELECT current_json FROM listings ORDER BY last_seen DESC,id'):
@@ -790,9 +822,9 @@ def _menu_reply(c, command):
         if not evidence_fresh(evidence_stamp(r,'specs'),now_at):continue
         if product_assessment(r)['deal_state'] not in DEAL_STATES:continue
         if not evidence_fresh(evidence_stamp(r,'availability'),now_at):r['availability']='UNKNOWN'
-        results.append(compact_alert(r,'LISTED').replace(' · New · ',' · '))
-        if len(results)==5:break
-    return '\n\n'.join(results) if results else 'No recent matching items in this category.'
+        results.append(r)
+        if len(results) == limit: break
+    return results
 
 def daemon():
     # One scheduler leader per persistent state volume, even if a second container is started.

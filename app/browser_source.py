@@ -102,6 +102,8 @@ def candidate_hint(title):
     import tracking
     from product_policy import candidate as goggles_candidate,parse as goggles_parse,settings as product_settings
     if goggles_candidate(title):return product_settings().get('enabled') and tracking.current()['skyzone'] and goggles_parse(title)['classification']!='REJECTED'
+    if tracking.mobula_model(title):
+        return tracking.current().get('mobula', True) and tracking.mobula_candidate(title)
     if tracking.term_match(title):return True
     if not tracking.current()['pcs']:return False
     return pc_candidate_hint(title)
