@@ -58,7 +58,7 @@ _UNSET=object()
 def assess(r,amount=_UNSET,classification=None):
     amount=r.get('asking_eur') if amount is _UNSET else amount
     cls=classification or r.get('classification','NEEDS_MANUAL_REVIEW')
-    if r.get('product_type')==tracking.CUSTOM:
+    if r.get('product_type')in {tracking.CUSTOM, tracking.MOBULA}:
         return dict(deal_state='WATCH_MATCH' if tracking.enabled(r) and cls in {'LIKELY_MATCH_UNVERIFIED','VERIFIED_MATCH'} else 'UNSUITABLE',
                     cpu_max_asking_eur=None,below_target_eur=None,cpu_reference={})
     if not is_goggles(r):return cpu_assessment(r.get('cpu'),amount,cls)

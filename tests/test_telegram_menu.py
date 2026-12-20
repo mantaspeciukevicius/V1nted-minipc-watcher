@@ -27,7 +27,13 @@ class MenuTests(unittest.TestCase):
         from telegram_menu import manual_check_reply
         self.assertEqual(authorized_command(self.message(text='/check'), 42, 'WatchBot'), 'check')
         self.assertEqual(manual_check_reply(lambda: {'state': 'BUSY'}), 'A marketplace check is already running.')
-        self.assertIn('partial check', manual_check_reply(lambda: {'outcome': 'PARTIAL_CHECK'}))
+        reply = manual_check_reply(lambda: {
+            'outcome': 'PARTIAL_CHECK', 'new_candidates': 0,
+            'recent_matches': 3, 'confirmed_available': 1,
+        })
+        self.assertIn('New candidates found: 0', reply)
+        self.assertIn('Recent matches: 3 (1 confirmed available)', reply)
+        self.assertIn('Scan status: partial check', reply)
 
     def test_worker_starts_first_check_and_handles_repeat(self):
         from telegram_menu import worker

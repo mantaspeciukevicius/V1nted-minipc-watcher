@@ -150,6 +150,7 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(self.c.execute('select count(*) from listings').fetchone()[0],0)
 
 class AdapterRecoveryTests(unittest.TestCase):
+    @patch.dict('tracking.DEFAULT', {'mobula': False})
     def exercise(self, market, blocked=False, *, block_on_page_two=False, detail_failure=None, card_duplicate=False):
         import sys,types
         from contextlib import ExitStack,nullcontext
