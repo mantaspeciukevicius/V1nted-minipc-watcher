@@ -1,4 +1,5 @@
 """Bounded public rendered classified adapter. No login or challenge bypass."""
+import tracking
 import json, re, time
 from pathlib import Path
 from datetime import datetime, timezone
@@ -123,7 +124,7 @@ def collect(root,normalize,c,config_dir=Path('/config')):
                 cards=search_cards(page.content())
                 from enhancements import page_link
                 pages_checked=1
-                if int(cfg.get('max_search_pages',1))>=2 and deadline-time.monotonic()>50:
+                if not tracking.extra_whoop_query(term) and int(cfg.get('max_search_pages',1))>=2 and deadline-time.monotonic()>50:
                     extra=page_link(page,url)
                     if extra:
                         time.sleep(pause)

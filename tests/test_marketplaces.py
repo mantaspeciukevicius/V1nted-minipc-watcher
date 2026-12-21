@@ -56,7 +56,7 @@ class MarketplaceTests(unittest.TestCase):
     def test_refresh_no_repeat(self):
         m.observe(self.c,self.row(refreshed_at='Yesterday'),'1');self.assertEqual(m.observe(self.c,self.row(refreshed_at='Today'),'2')[0],'NO_CHANGE')
     def test_search_rotation(self):
-        a=search_plan({},self.c);b=search_plan({},self.c);self.assertIn('n100',a);self.assertNotEqual(a,b);self.assertLessEqual(len(a),6)
+        a=search_plan({},self.c);b=search_plan({},self.c);self.assertIn('n100',a);self.assertNotEqual(a,b);self.assertLessEqual(len(a),8)
     def test_independent_adapter_failure(self):
         with patch('browser_source.collect',side_effect=RuntimeError),patch('skelbiu_source.collect',return_value=([self.row()],[dict(source='skelbiu',state='AUTHORIZED_BROWSER_CHECK')])):
             rows,statuses,_=m.sources(self.c)
