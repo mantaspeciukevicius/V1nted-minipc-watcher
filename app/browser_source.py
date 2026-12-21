@@ -2,6 +2,7 @@
 
 Only rendered DOM is read. No API calls, cookie import, stealth, or CAPTCHA handling.
 """
+import tracking
 import json
 import subprocess
 import select
@@ -99,7 +100,6 @@ def price_from_text(text):
 
 
 def candidate_hint(title):
-    import tracking
     from product_policy import candidate as goggles_candidate,parse as goggles_parse,settings as product_settings
     if goggles_candidate(title):return product_settings().get('enabled') and tracking.current()['skyzone'] and goggles_parse(title)['classification']!='REJECTED'
     if tracking.mobula_model(title):
@@ -320,7 +320,7 @@ def collect(root,normalize,c,config_dir=Path('/config')):
                     cards=page.locator('a[href*="/items/"][data-testid$="--overlay-link"]').evaluate_all("""els=>els.map(e=>{const card=e.closest('[data-testid^="product-item-id-"][class*="new-item-box__container"]'); return {url:e.href,title:e.getAttribute('title')||e.getAttribute('aria-label')||e.innerText,price:card?.querySelector('[data-testid$="--price-text"]')?.innerText||'',card:card?.innerText||''};})""")
                     from enhancements import page_link
                     pages_checked=1
-                    if int(cfg.get('max_search_pages',1))>=2 and deadline-time.monotonic()>75:
+                    if not tracking.extra_whoop_query(query) and int(cfg.get('max_search_pages',1))>=2 and deadline-time.monotonic()>75:
                         extra=page_link(page,url)
                         if extra:
                             time.sleep(cfg['pause_seconds'])

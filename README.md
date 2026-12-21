@@ -1,6 +1,6 @@
-# Mini PC and Skyzone FPV Watcher
+# Mini PC and FPV Watcher
 
-Personal Vinted.lt and Skelbiu.lt mini PC and Skyzone goggles monitoring on LarkBox, with persistent history and Telegram reports.
+Personal Vinted.lt and Skelbiu.lt mini PC, Skyzone goggles, and FPV whoop monitoring on LarkBox, with persistent history and Telegram reports.
 
 **Documentation updated 3 December 2026.** The repository now includes the latest deployed source and tests, with safe configuration examples. See [DEPLOYMENT.md](DEPLOYMENT.md) for deployment boundaries and required local setup.
 
@@ -170,7 +170,7 @@ remain available on demand; status reports no scheduled daily summary in this mo
 
 ### Skyzone FPV goggles (16 December 2026)
 
-The same watcher now monitors two categories: mini PCs and Skyzone FPV goggles.
+The same watcher monitors mini PCs, Skyzone FPV goggles, and FPV whoops.
 Both Vinted.lt and Skelbiu.lt receive one `skyzone` search per existing 30-minute
 run, before CPU discovery. The CPU frequent searches and rotating terms remain,
 and the same browser session, source deadlines and detail limits are used.
@@ -237,3 +237,15 @@ listings keep their category rules. Use `/settings pcs off` or
 `/settings skyzone_max 300` caps Skyzone asking prices in euros; use
 `/settings skyzone_max default` to fall back to the file policy.
 Changes persist in SQLite and take effect on the next check.
+
+### FPV whoops
+
+Vinted.lt and Skelbiu.lt search for Air65, Mobula6, and Mobula7 on each check.
+One additional model rotates each half-hour slot from Air75, Meteor65, Meteor75,
+Meteor85, Mobula8, and Mobeetle6. Air65 and the rotating model get one results
+page per source within the existing time budget. Model matching also accepts
+spaced titles and variants such as Meteor75 Pro. Parts-only listings and
+explicitly defective drones are excluded.
+
+Use `/settings whoops off` to pause this watch and `/settings whoops on` to resume.
+The existing `/settings mobula` command controls the same watch.

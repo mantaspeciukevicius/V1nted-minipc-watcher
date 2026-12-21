@@ -19,7 +19,7 @@ class TrackingTests(unittest.TestCase):
         return reply
     def test_add_and_remove_update_queries_and_candidates(self):
         self.assertIn('Saved',self.apply('add','DJI RC-2'))
-        self.assertEqual(tracking.queries(['N100']),['dji rc 2','Mobula6','Mobula7','N100'])
+        self.assertEqual(tracking.queries(['N100'])[:-1],['dji rc 2','Mobula6','Mobula7','N100','Air65'])
         self.assertTrue(candidate_hint('Used DJI RC-2'))
         self.assertFalse(candidate_hint('Used DJI RC 20'))
         self.apply('remove','DJI RC 2')
@@ -29,7 +29,7 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(tracking.current()['terms'],['radio master','good monitor'])
     def test_toggles_preserve_other_queries(self):
         self.apply('settings','pcs off')
-        self.assertEqual(tracking.queries(['N100'],['skyzone']),['skyzone','Mobula6','Mobula7'])
+        self.assertEqual(tracking.queries(['N100'],['skyzone'])[:-1],['skyzone','Mobula6','Mobula7','Air65'])
         self.assertFalse(candidate_hint('Mini PC N100'))
     def test_skyzone_ceiling_is_independent(self):
         self.apply('settings','skyzone_max 250')

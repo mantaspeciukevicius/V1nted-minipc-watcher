@@ -2,14 +2,29 @@
 from contextvars import ContextVar
 import json
 import re
+import time
 
 KEY = 'telegram_tracking_v1'
 DEFAULT = {'pcs': True, 'skyzone': True, 'mobula': True, 'terms': [], 'skyzone_max': None}
 CURRENT = ContextVar('tracking_settings', default=DEFAULT)
 CUSTOM = 'keyword_watch'
 MOBULA = 'mobula_drone'
-MOBULA_TERMS = ('Mobula6', 'Mobula7')
-MOBULA_MODEL = re.compile(r'\bmobula[\s-]*([67])(?=\b|hd(?:zero)?\b|eco\b)', re.I)
+WHOOP_FREQUENT = ('Mobula6', 'Mobula7', 'Air65')
+WHOOP_ROTATING = ('Air75', 'Meteor65', 'Meteor75', 'Meteor85', 'Mobula8', 'Mobeetle6')
+WHOOP_MODELS = {
+    re.sub(r'[^a-z0-9]', '', model.lower()): model
+    for model in (*WHOOP_FREQUENT, *WHOOP_ROTATING)
+}
+WHOOP_MODEL = re.compile(
+    r'\b((?:mobula[\s-]*[678]|air[\s-]*(?:65|75)|meteor[\s-]*(?:65|75|85)|mobeetle[\s-]*6))'
+    r'(?=\b|(?:hd(?:zero)?|eco|pro|se)\b)', re.I
+)
+
+
+def extra_whoop_query(term):
+    return term in ('Air65', *WHOOP_ROTATING)
+
+
 MOBULA_PART = re.compile(
     r'\b(?:frames?|motors?|props?|propellers?|canop(?:y|ies)|chargers?|receivers?|cameras?|antennas?|'
     r'goggles?|parts?|spares?|aio|fc|esc|cases?|batter(?:y|ies)|rėm\w*|varikli\w*|propeler\w*|'
@@ -18,8 +33,8 @@ MOBULA_FAULT = re.compile(r'\b(?:for parts|parts only|neveikia|suged\w*|not work
 
 
 def mobula_model(title):
-    match = MOBULA_MODEL.search(title)
-    return 'Mobula' + match[1] if match else None
+    match = WHOOP_MODEL.search(title)
+    return WHOOP_MODELS[re.sub(r'[^a-z0-9]', '', match[1].lower())] if match else None
 
 
 def mobula_candidate(title, description=''):
@@ -51,7 +66,13 @@ def enabled(record):
 
 def queries(base, skyzone=()):
     cfg=current()
-    return list(dict.fromkeys([*(skyzone if cfg['skyzone'] else ()), *cfg['terms'], *(MOBULA_TERMS if cfg.get('mobula', True) else ()), *(base if cfg['pcs'] else ())]))
+    watch_whoops = cfg.get('mobula', True)
+    terms = [*(skyzone if cfg['skyzone'] else ()), *cfg['terms'],
+             *(WHOOP_FREQUENT[:2] if watch_whoops else ()), *(base if cfg['pcs'] else ())]
+    if watch_whoops:
+        rotation = int(time.time() // 1800) % len(WHOOP_ROTATING)
+        terms.extend((WHOOP_FREQUENT[2], WHOOP_ROTATING[rotation]))
+    return list(dict.fromkeys(terms))
 
 def view(cfg):
     cap=cfg['skyzone_max']
@@ -60,12 +81,12 @@ def view(cfg):
         'Mini PCs: '+('on (existing CPU and RAM rules)' if cfg['pcs'] else 'off'),
         'Skyzone: '+('on' if cfg['skyzone'] else 'off')+
         (' · menu cap €'+str(cap) if cap is not None else ' · file price policy'),
-        'Mobula6 and Mobula7: '+('on' if cfg.get('mobula', True) else 'off'),
+        'FPV whoops (Air, Meteor, Mobula and Mobeetle): '+('on' if cfg.get('mobula', True) else 'off'),
         'Extra title searches: '+(', '.join(cfg['terms']) or 'none'),
         '',
         '/add <phrase> · /remove <phrase>',
         '/settings pcs on|off · /settings skyzone on|off',
-        '/settings mobula on|off',
+        '/settings whoops on|off',
         '/settings skyzone_max <euros>|default',
     ])
 
@@ -89,6 +110,8 @@ def edit(c, command, argument):
             parts=argument.lower().split()
             if len(parts)!=2:return view(cfg)
             key,value=parts
+            if key == 'whoops':
+                key = 'mobula'
             if key in {'pcs','skyzone','mobula'} and value in {'on','off'}:
                 cfg[key]=value=='on'
             elif key=='skyzone_max' and (value=='default' or re.fullmatch(r'[1-9][0-9]{0,4}',value)):
