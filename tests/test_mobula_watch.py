@@ -27,6 +27,17 @@ class MobulaWatchTests(unittest.TestCase):
             with patch('tracking.time.time', return_value=1800 * index):
                 self.assertEqual(tracking.queries([])[-2:], ['Air65', term])
 
+    def test_standalone_cases_and_frames_are_excluded(self):
+        for title in ('Air65 dėklas', 'Mobula7 etui', 'Futerał do Meteor75',
+                      'Meteor65 rama', 'Air75 korpusas', 'Mobula8 chassis',
+                      'Air65 rėmelis', 'Air65 case with lid'):
+            self.assertFalse(candidate_hint(title), title)
+        self.assertFalse(tracking.mobula_candidate('Air65', 'Tik dėklas, dronas nepridedamas.'))
+        self.assertFalse(tracking.mobula_candidate('Mobula7', 'Frame only.'))
+        self.assertTrue(candidate_hint('Air65 su dėklu'))
+        self.assertTrue(candidate_hint('Mobula7 with spare frame'))
+        self.assertTrue(candidate_hint('Meteor75 Pro z etui'))
+
     def test_toggle_and_uncapped_price(self):
         row = dict(product_type=tracking.MOBULA, classification='LIKELY_MATCH_UNVERIFIED', asking_eur=250)
         self.assertEqual(assess(row)['deal_state'], 'WATCH_MATCH')

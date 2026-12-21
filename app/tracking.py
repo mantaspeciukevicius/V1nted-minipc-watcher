@@ -25,9 +25,23 @@ def extra_whoop_query(term):
     return term in ('Air65', *WHOOP_ROTATING)
 
 
+WHOOP_CASE_OR_FRAME = (
+    r'frames?|chassis|housings?|cases?|shells?|'
+    r'rėm(?:as|ai|o|ų|el\w*)|rem(?:as|ai|o|u)|korpus\w*|dėkl\w*|dekl\w*|'
+    r'etui|étui|futerał\w*|pokrowi\w*|ram(?:a|ka|y|ki|kę|ek)|obudow\w*|'
+    r'châssis|gehaeuse|gehäuse|rahmen'
+)
+WHOOP_ACCESSORY_ONLY = re.compile(
+    rf'\b(?:(?:only|just|tik|tylko|nur|seulement)\s+(?:{WHOOP_CASE_OR_FRAME})|'
+    rf'(?:{WHOOP_CASE_OR_FRAME})\s+only|'
+    r'(?:without|no|be|bez|sans)\s+(?:the\s+)?(?:drone|dron\w*|quadcopter|whoop)|'
+    r'(?:drone|quadcopter|whoop)\s+not included|dron\w*\s+(?:neparduodamas|nepridedamas))\b',
+    re.I,
+)
+
 MOBULA_PART = re.compile(
-    r'\b(?:frames?|motors?|props?|propellers?|canop(?:y|ies)|chargers?|receivers?|cameras?|antennas?|'
-    r'goggles?|parts?|spares?|aio|fc|esc|cases?|batter(?:y|ies)|rėm\w*|varikli\w*|propeler\w*|'
+    rf'\b(?:{WHOOP_CASE_OR_FRAME}|motors?|props?|propellers?|canop(?:y|ies)|chargers?|receivers?|cameras?|antennas?|'
+    r'goggles?|parts?|spares?|aio|fc|esc|batter(?:y|ies)|varikli\w*|propeler\w*|'
     r'dalim\w*|neveikia|suged\w*|broken|defective)\b', re.I)
 MOBULA_FAULT = re.compile(r'\b(?:for parts|parts only|neveikia|suged\w*|not working|defective)\b', re.I)
 
@@ -39,9 +53,11 @@ def mobula_model(title):
 
 def mobula_candidate(title, description=''):
     # Accessories included after the drone name do not turn it into a parts listing.
-    item = re.split(r'\+|\b(?:with|su)\b', title, maxsplit=1, flags=re.I)[0]
+    item = re.split(r'\+|\b(?:with|su|z|avec|mit)\b', title, maxsplit=1, flags=re.I)[0]
+    evidence = title + ' ' + description
     return bool(mobula_model(item) and not MOBULA_PART.search(item)
-                and not MOBULA_FAULT.search(title + ' ' + description))
+                and not WHOOP_ACCESSORY_ONLY.search(evidence)
+                and not MOBULA_FAULT.search(evidence))
 
 
 def load(c):
