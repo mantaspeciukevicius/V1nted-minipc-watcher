@@ -244,8 +244,8 @@ Vinted.lt and Skelbiu.lt search for Air65, Mobula6, and Mobula7 on each check.
 One additional model rotates each half-hour slot from Air75, Meteor65, Meteor75,
 Meteor85, Mobula8, and Mobeetle6. Air65 and the rotating model get one results
 page per source within the existing time budget. Model matching also accepts
-spaced titles and variants such as Meteor75 Pro. Parts-only listings and
-explicitly defective drones are excluded.
+spaced titles and variants such as Meteor75 Pro. Parts-only listings, explicitly defective drones,
+and Air75 keyboard listings are excluded.
 
 Use `/settings whoops off` to pause this watch and `/settings whoops on` to resume.
 The existing `/settings mobula` command controls the same watch.

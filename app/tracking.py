@@ -41,8 +41,12 @@ WHOOP_ACCESSORY_ONLY = re.compile(
 
 MOBULA_PART = re.compile(
     rf'\b(?:{WHOOP_CASE_OR_FRAME}|motors?|props?|propellers?|canop(?:y|ies)|chargers?|receivers?|cameras?|antennas?|'
-    r'goggles?|parts?|spares?|aio|fc|esc|batter(?:y|ies)|varikli\w*|propeler\w*|'
+    r'goggles?|parts?|spares?|aio|fc|esc|batter(?:y|ies)|varikli\w*|silnik\w*|propeler\w*|'
     r'dalim\w*|neveikia|suged\w*|broken|defective)\b', re.I)
+WHOOP_KEYBOARD = re.compile(
+    r'\b(?:nuphy|keyboards?|keycaps?|klaviat[ūu]r\w*|klawiatur\w*|tastatur\w*|claviers?)\b',
+    re.I,
+)
 MOBULA_FAULT = re.compile(r'\b(?:for parts|parts only|neveikia|suged\w*|not working|defective)\b', re.I)
 
 
@@ -56,6 +60,7 @@ def mobula_candidate(title, description=''):
     item = re.split(r'\+|\b(?:with|su|z|avec|mit)\b', title, maxsplit=1, flags=re.I)[0]
     evidence = title + ' ' + description
     return bool(mobula_model(item) and not MOBULA_PART.search(item)
+                and not WHOOP_KEYBOARD.search(title)
                 and not WHOOP_ACCESSORY_ONLY.search(evidence)
                 and not MOBULA_FAULT.search(evidence))
 
@@ -76,7 +81,11 @@ def term_match(title):
 
 def enabled(record):
     kind=record.get('product_type')
-    if kind==MOBULA:return current().get('mobula', True)
+    if kind == MOBULA:
+        title = record.get('title')
+        return current().get('mobula', True) and (
+            not title or mobula_candidate(title, record.get('description') or '')
+        )
     if kind==CUSTOM:return bool(term_match(record.get('title','')))
     return current()['skyzone'] if kind=='fpv_goggles' else current()['pcs']
 
