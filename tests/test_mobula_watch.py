@@ -38,6 +38,26 @@ class MobulaWatchTests(unittest.TestCase):
         self.assertTrue(candidate_hint('Mobula7 with spare frame'))
         self.assertTrue(candidate_hint('Meteor75 Pro z etui'))
 
+    def test_air75_keyboard_and_motor_listings_are_excluded(self):
+        for title in (
+            'Nuphy Air75 V1',
+            'NuPhy Air75 V3',
+            'Nuphy Air75 V3 bezprzewodowa klawiatura mechaniczna, Hot Swap aluminiowa',
+            'Nuphy Air75 klaviatūra',
+            'Klawiatura mechaniczna Air75',
+            '2x silnik BetaFPV 0802 28000KV – Air75 II Champion',
+            'Silniki do Air75',
+        ):
+            with self.subTest(title=title):
+                self.assertFalse(candidate_hint(title))
+                row = dict(product_type=tracking.MOBULA, title=title,
+                           classification='LIKELY_MATCH_UNVERIFIED', asking_eur=70)
+                self.assertEqual(assess(row)['deal_state'], 'UNSUITABLE')
+
+        for title in ('Air75', 'BetaFPV Air75 II Champion',
+                      'BetaFPV Air75 II Champion z zapasowymi silnikami'):
+            self.assertTrue(candidate_hint(title), title)
+
     def test_toggle_and_uncapped_price(self):
         row = dict(product_type=tracking.MOBULA, classification='LIKELY_MATCH_UNVERIFIED', asking_eur=250)
         self.assertEqual(assess(row)['deal_state'], 'WATCH_MATCH')
