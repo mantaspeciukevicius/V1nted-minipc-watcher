@@ -58,6 +58,39 @@ class MobulaWatchTests(unittest.TestCase):
                       'BetaFPV Air75 II Champion z zapasowymi silnikami'):
             self.assertTrue(candidate_hint(title), title)
 
+    def test_localized_parts_and_defective_whoops_are_excluded(self):
+        for title in (
+            'Pudełko FPV BetaFPV Air65 Air75 Meteor65 Meteor75 PRO II Nitros-111 BI-JN',
+            'Pudelko do Air65',
+            'Walizka transportowa Meteor75 Pro',
+            '3D spausdintas lagaminas BetaFPV Air65 II',
+            'Dėžutė Air75',
+            'Nowe Śmigła FPV Gemfan 35mms-2 1mm Tiny Whoop Meteor65 Pro PC',
+            'Smigla do Meteor65',
+            'Ładowarka do Mobula7',
+            'Akumulatory do Air75',
+            'Sraigtai Meteor65',
+            'Air65 uszkodzony',
+        ):
+            with self.subTest(title=title):
+                self.assertFalse(candidate_hint(title))
+                row = dict(product_type=tracking.MOBULA, title=title,
+                           classification='LIKELY_MATCH_UNVERIFIED', asking_eur=70)
+                self.assertEqual(assess(row)['deal_state'], 'UNSUITABLE')
+
+        self.assertFalse(tracking.mobula_candidate('BetaFPV Air65', 'Tylko pudełko.'))
+        self.assertFalse(tracking.mobula_candidate('Meteor65 Pro', 'Dron nie jest w zestawie.'))
+        self.assertFalse(tracking.mobula_candidate('Air75', 'Sprzedaję na części.'))
+        self.assertFalse(tracking.mobula_candidate('Betafpv Air75', 'W dronie nie działa kamera.'))
+        for title in (
+            'BetaFPV Air65 z pudełkiem',
+            'Meteor65 Pro + śmigła',
+            'Air75 su dėžute',
+            'BetaFPV Meteor75 Pro II RTF Kit',
+            'Betafpv Air75 – DJI O4 Lite nowy EU + RCinPower 27000KV + 8 baterii LAVA',
+        ):
+            self.assertTrue(candidate_hint(title), title)
+
     def test_toggle_and_uncapped_price(self):
         row = dict(product_type=tracking.MOBULA, classification='LIKELY_MATCH_UNVERIFIED', asking_eur=250)
         self.assertEqual(assess(row)['deal_state'], 'WATCH_MATCH')

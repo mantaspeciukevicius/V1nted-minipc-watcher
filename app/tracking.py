@@ -28,26 +28,37 @@ def extra_whoop_query(term):
 WHOOP_CASE_OR_FRAME = (
     r'frames?|chassis|housings?|cases?|shells?|'
     r'rėm(?:as|ai|o|ų|el\w*)|rem(?:as|ai|o|u)|korpus\w*|dėkl\w*|dekl\w*|'
+    r'pude[łl][a-ząćęłńóśźż]*|waliz\w*|lagamin\w*|dėžut\w*|dezut\w*|'
     r'etui|étui|futerał\w*|pokrowi\w*|ram(?:a|ka|y|ki|kę|ek)|obudow\w*|'
     r'châssis|gehaeuse|gehäuse|rahmen'
 )
+WHOOP_PART = (
+    rf'{WHOOP_CASE_OR_FRAME}|'
+    r'motors?|props?|propellers?|canop(?:y|ies)|chargers?|receivers?|cameras?|antennas?|'
+    r'goggles?|parts?|spares?|aio|fc|esc|batter(?:y|ies)|'
+    r'varikli\w*|propeler\w*|sraigt\w*|įkrovikl\w*|dalim\w*|'
+    r'silnik\w*|[śs]mig[łl]\w*|ładowark\w*|ladowark\w*|'
+    r'akumulator\w*|odbiornik\w*|kamerek|kamerk\w*|anten\w*'
+)
 WHOOP_ACCESSORY_ONLY = re.compile(
-    rf'\b(?:(?:only|just|tik|tylko|nur|seulement)\s+(?:{WHOOP_CASE_OR_FRAME})|'
-    rf'(?:{WHOOP_CASE_OR_FRAME})\s+only|'
+    rf'\b(?:(?:only|just|tik|tylko|nur|seulement)\s+(?:{WHOOP_PART})|'
+    rf'(?:{WHOOP_PART})\s+only|'
     r'(?:without|no|be|bez|sans)\s+(?:the\s+)?(?:drone|dron\w*|quadcopter|whoop)|'
-    r'(?:drone|quadcopter|whoop)\s+not included|dron\w*\s+(?:neparduodamas|nepridedamas))\b',
+    r'(?:drone|quadcopter|whoop)\s+not included|'
+    r'dron\w*\s+(?:neparduodamas|nepridedamas|nie\s+(?:jest\s+)?w\s+zestawie))\b',
     re.I,
 )
 
-MOBULA_PART = re.compile(
-    rf'\b(?:{WHOOP_CASE_OR_FRAME}|motors?|props?|propellers?|canop(?:y|ies)|chargers?|receivers?|cameras?|antennas?|'
-    r'goggles?|parts?|spares?|aio|fc|esc|batter(?:y|ies)|varikli\w*|silnik\w*|propeler\w*|'
-    r'dalim\w*|neveikia|suged\w*|broken|defective)\b', re.I)
+MOBULA_PART = re.compile(rf'\b(?:{WHOOP_PART}|neveikia|suged\w*|broken|defective)\b', re.I)
 WHOOP_KEYBOARD = re.compile(
     r'\b(?:nuphy|keyboards?|keycaps?|klaviat[ūu]r\w*|klawiatur\w*|tastatur\w*|claviers?)\b',
     re.I,
 )
-MOBULA_FAULT = re.compile(r'\b(?:for parts|parts only|neveikia|suged\w*|not working|defective)\b', re.I)
+MOBULA_FAULT = re.compile(
+    r'\b(?:for parts|parts only|neveikia|suged\w*|not working|defective|'
+    r'uszkodz\w*|niesprawn\w*|nie działa|na części)\b',
+    re.I,
+)
 
 
 def mobula_model(title):
@@ -58,7 +69,7 @@ def mobula_model(title):
 def mobula_candidate(title, description=''):
     # Accessories included after the drone name do not turn it into a parts listing.
     item = re.split(r'\+|\b(?:with|su|z|avec|mit)\b', title, maxsplit=1, flags=re.I)[0]
-    evidence = title + ' ' + description
+    evidence = title + '\n' + description
     return bool(mobula_model(item) and not MOBULA_PART.search(item)
                 and not WHOOP_KEYBOARD.search(title)
                 and not WHOOP_ACCESSORY_ONLY.search(evidence)
