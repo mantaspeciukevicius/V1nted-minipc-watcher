@@ -23,6 +23,10 @@ class MobulaWatchTests(unittest.TestCase):
         self.assertFalse(candidate_hint('Air65 replacement canopy'))
         self.assertFalse(candidate_hint('Meteor75 Pro frame'))
         self.assertFalse(candidate_hint('Air650'))
+        for title, model in (('Meteor65 Pro II', 'Meteor65'), ('Meteor75 Pro II', 'Meteor75')):
+            self.assertIn(title.removesuffix(' II'), tracking.WHOOP_ROTATING)
+            self.assertTrue(tracking.extra_whoop_query(title.removesuffix(' II')))
+            self.assertEqual(tracking.mobula_model(title), model)
         for index, term in enumerate(tracking.WHOOP_ROTATING):
             with patch('tracking.time.time', return_value=1800 * index):
                 self.assertEqual(tracking.queries([])[-2:], ['Air65', term])

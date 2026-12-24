@@ -242,7 +242,7 @@ Changes persist in SQLite and take effect on the next check.
 
 Vinted.lt and Skelbiu.lt search for Air65, Mobula6, and Mobula7 on each check.
 One additional model rotates each half-hour slot from Air75, Meteor65, Meteor75,
-Meteor85, Mobula8, and Mobeetle6. Air65 and the rotating model get one results
+Meteor85, Mobula8, Mobeetle6, Meteor65 Pro, and Meteor75 Pro. Air65 and the rotating term get one results
 page per source within the existing time budget. Model matching also accepts
 spaced titles and variants such as Meteor75 Pro. Standalone cases, frames, propellers, chargers and other parts are excluded,
 along with explicitly defective drones and Air75 keyboards. The filter recognizes
