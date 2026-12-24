@@ -10,10 +10,11 @@ CURRENT = ContextVar('tracking_settings', default=DEFAULT)
 CUSTOM = 'keyword_watch'
 MOBULA = 'mobula_drone'
 WHOOP_FREQUENT = ('Mobula6', 'Mobula7', 'Air65')
-WHOOP_ROTATING = ('Air75', 'Meteor65', 'Meteor75', 'Meteor85', 'Mobula8', 'Mobeetle6')
+WHOOP_ROTATING_MODELS = ('Air75', 'Meteor65', 'Meteor75', 'Meteor85', 'Mobula8', 'Mobeetle6')
+WHOOP_ROTATING = (*WHOOP_ROTATING_MODELS, 'Meteor65 Pro', 'Meteor75 Pro')
 WHOOP_MODELS = {
     re.sub(r'[^a-z0-9]', '', model.lower()): model
-    for model in (*WHOOP_FREQUENT, *WHOOP_ROTATING)
+    for model in (*WHOOP_FREQUENT, *WHOOP_ROTATING_MODELS)
 }
 WHOOP_MODEL = re.compile(
     r'\b((?:mobula[\s-]*[678]|air[\s-]*(?:65|75)|meteor[\s-]*(?:65|75|85)|mobeetle[\s-]*6))'
