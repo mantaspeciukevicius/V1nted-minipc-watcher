@@ -218,6 +218,13 @@ def normalize(c,r,source):
     return result
 
 def in_buyer_scope(r):
+    if tracking.title_matches('stokke tripp trapp', r.get('title') or ''):
+        seller_country = (r.get('seller_country') or '').strip().upper()
+        if seller_country and seller_country != 'LT':
+            return False
+        if not seller_country and not (r['id'].startswith('skelbiu:')
+                                      and (r.get('seller_location') or '').strip()):
+            return False
     buyer=os.getenv('BUYER_MARKET','').strip().upper()
     if r['id'].startswith('skelbiu:'): return True
     if not buyer: return True

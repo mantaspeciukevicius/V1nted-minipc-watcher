@@ -87,9 +87,36 @@ def current():
 def words(value):
     return ' '.join(re.findall(r'[^\W_]+', value.casefold()))
 
+# Keys match the saved watch terms. Patterns operate on normalized title words.
+WATCH_ALIASES = {
+    'rapidfire': r'rapid ?fire',
+    'tbs fusion': r'tbs ?fusion|team blacksheep fusion|(?:fpv|analog) fusion|fusion (?:vrx|fpv|module|modulis)',
+    'vsx s520': r'(?:vsx ?|pioneer )s ?520(?! d\b)',
+    'vsx s520d': r'(?:vsx ?|pioneer )s ?520 ?d',
+    'tx l50': r'(?:tx ?|onkyo )l ?50',
+    'stokke tripp trapp': r'tripp ?trapp|stokke trip ?trapp?',
+}
+WATCH_QUERY_VARIANTS = {
+    'rapidfire': ('rapid fire',),
+    'tbs fusion': ('fusion module', 'fusion vrx'),
+    'vsx s520': ('vsx-s520', 'pioneer s520'),
+    'vsx s520d': ('vsx-s520d', 'pioneer s520d'),
+    'tx l50': ('tx-l50', 'onkyo l50'),
+    'stokke tripp trapp': ('tripp trapp', 'tripptrapp', 'stokke trip trap'),
+}
+
+
+def title_matches(term, title):
+    normalized = words(term)
+    pattern = WATCH_ALIASES.get(normalized, re.escape(normalized))
+    return bool(normalized and re.search(r'(?<!\w)(?:' + pattern + r')(?!\w)', words(title)))
+
+
 def term_match(title):
-    title = ' '+words(title)+' '
-    return next((term for term in current()['terms'] if ' '+words(term)+' ' in title), None)
+    # The D model must win when a seller writes its suffix as a separate word.
+    terms = sorted(current()['terms'], key=lambda term: words(term) != 'vsx s520d')
+    return next((term for term in terms if title_matches(term, title)), None)
+
 
 def enabled(record):
     kind=record.get('product_type')
@@ -109,6 +136,10 @@ def queries(base, skyzone=()):
     if watch_whoops:
         rotation = int(time.time() // 1800) % len(WHOOP_ROTATING)
         terms.extend((WHOOP_FREQUENT[2], WHOOP_ROTATING[rotation]))
+    variants = [alias for term in cfg['terms'] for alias in WATCH_QUERY_VARIANTS.get(words(term), ())]
+    if variants:
+        rotation = int(time.time() // 1800) % len(variants)
+        terms.insert(int(bool(skyzone and cfg['skyzone'])) + len(cfg['terms']), variants[rotation])
     return list(dict.fromkeys(terms))
 
 def view(cfg):
