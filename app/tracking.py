@@ -87,15 +87,23 @@ def current():
 def words(value):
     return ' '.join(re.findall(r'[^\W_]+', value.casefold()))
 
+# Spacing and punctuation within a known model code are optional.
+RECEIVER_MODELS = {
+    'vsx s520': r'(?:v ?s ?x ?|pioneer )s ?5 ?2 ?0(?! ?d\b)',
+    'vsx s520d': r'(?:v ?s ?x ?|pioneer )s ?5 ?2 ?0 ?d',
+    'vsx 534': r'v ?s ?x ?5 ?3 ?4',
+    'vsx 535': r'v ?s ?x ?5 ?3 ?5(?: ?d ?a ?b)?',
+    'tx l50': r'(?:t ?x ?|onkyo )l ?5 ?0',
+    'tx sr393': r'(?:t ?x ?|onkyo )s ?r ?3 ?9 ?3',
+    'tx sr494': r'(?:t ?x ?|onkyo )s ?r ?4 ?9 ?4',
+    'dsx 3': r'd ?s ?x ?3',
+}
+
 # Keys match the saved watch terms. Patterns operate on normalized title words.
 WATCH_ALIASES = {
     'rapidfire': r'rapid ?fire',
     'tbs fusion': r'tbs ?fusion|team blacksheep fusion|(?:fpv|analog) fusion|fusion (?:vrx|fpv|module|modulis)',
-    'vsx s520': r'(?:vsx ?|pioneer )s ?520(?! d\b)',
-    'vsx s520d': r'(?:vsx ?|pioneer )s ?520 ?d',
-    'tx l50': r'(?:tx ?|onkyo )l ?50',
-    'tx sr393': r'(?:tx ?|onkyo )sr ?393',
-    'dsx 3': r'dsx ?3',
+    **RECEIVER_MODELS,
     'stokke tripp trapp': r'tripp ?trapp|stokke (?:trip ?trapp?|tripp tarpp)',
 }
 BATTERY_TERM = '1s lipo'
@@ -106,7 +114,12 @@ WATCH_QUERY_VARIANTS = {
     'tbs fusion': ('fusion module', 'fusion vrx'),
     'vsx s520': ('vsx-s520', 'pioneer s520'),
     'vsx s520d': ('vsx-s520d', 'pioneer s520d'),
-    'tx l50': ('tx-l50', 'onkyo l50'),
+    'tx l50': ('tx-l50', 'onkyo l50', 'txl50'),
+    'vsx 534': ('vsx-534', 'vsx534'),
+    'vsx 535': ('vsx-535', 'vsx535', 'vsx-535dab'),
+    'tx sr393': ('tx-sr393', 'txsr393'),
+    'tx sr494': ('tx-sr494', 'txsr494'),
+    'dsx 3': ('dsx-3', 'dsx3'),
     'stokke tripp trapp': ('tripp trapp', 'tripptrapp', 'stokke trip trap'),
 }
 
@@ -193,7 +206,7 @@ def watch_item(term, title):
         return not re.search(
             r'\b(?:car ?seats?|automobilin\w*|auto kėdut\w*|autokėdut\w*|'
             r'fotelik samochodowy|autositz|isofix|gultuk\w*|newborn set|infant (?:lounger|bouncer)|tipo|style|replica)\b', subject)
-    if term in {'vsx s520', 'vsx s520d', 'tx l50', 'dsx 3', 'tx sr393'}:
+    if term in RECEIVER_MODELS:
         return not re.search(r'\b(?:remote|pult\w*|pilot|manual|instrukcij\w*)\b', subject)
     return True
 
