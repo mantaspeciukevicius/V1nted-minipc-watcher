@@ -1,20 +1,18 @@
-# Mini PC and FPV Watcher
+# Marketplace Watcher
 
-Personal Vinted.lt and Skelbiu.lt mini PC, Skyzone goggles, and FPV whoop monitoring on LarkBox, with persistent history and Telegram reports.
+Monitor Vinted.lt and Skelbiu.lt for saved searches, with persistent history and Telegram alerts.
 
-**Documentation updated 3 December 2026.** The repository now includes the latest deployed source and tests, with safe configuration examples. See [DEPLOYMENT.md](DEPLOYMENT.md) for deployment boundaries and required local setup.
+See [DEPLOYMENT.md](DEPLOYMENT.md) for deployment boundaries and required local setup.
 
 ## Current behavior
 
 - Checks every **30 minutes** in **Europe/Vilnius**; this installation uses items-only Telegram alerts (daily summaries are optional).
-- Minimum **12 GB installed RAM**, approved CPU-specific asking-price ceilings and **20% negotiation allowance**.
-- Frequent CPU searches plus rotating brand/model/generic terms, including NiPoGi.
 - Up to **two visibly linked results pages** per query, within bounded source deadlines.
 - New-candidate/drop notifications; unchanged listings and price increases do not send deal alerts.
 - SQLite history, persistent Telegram outbox, safe backups, failure/recovery alerts and diagnostic retention.
 - Explicit unknown availability/delivery/costs; no automatic login or purchase.
 
-Detailed behavior, limitations and architecture: [PROJECT.md](PROJECT.md). Access and browser operations: [BROWSER.md](BROWSER.md). CPU evidence: [CPU_RESEARCH.md](CPU_RESEARCH.md).
+Detailed behavior, limitations and architecture: [PROJECT.md](PROJECT.md). Access and browser operations: [BROWSER.md](BROWSER.md).
 
 ## Operating the existing installation
 
@@ -59,9 +57,6 @@ Secrets stay in the live `.env` file (never commit it). Read-only configuration 
 | `SCHEDULE` | `half_hourly` |
 | `NOTIFY_MODE` | `deals_and_daily` |
 | `DAILY_REPORT_TIME` | `19:00` |
-| `MIN_RAM_GB` | `12` |
-| `NEGOTIATION_MARGIN_PERCENT` | `20` |
-| `MAX_ASKING_PRICE_EUR` | Default absolute cap `175` |
 | `BUYER_MARKET` | `LT` |
 | `ALLOWED_SELLER_COUNTRIES` | `LT,PL,FI,LV,EE` |
 | `EVIDENCE_RETENTION_DAYS` | `30` |
@@ -69,7 +64,7 @@ Secrets stay in the live `.env` file (never commit it). Read-only configuration 
 | `RETENTION_DAYS` | Backup retention; price history is not pruned |
 | `ENABLE_TELEGRAM` | Enabled with locally configured token/chat |
 
-CPU ceilings and approval: `config/cpu-policy.json`. Browser query/budget/pagination bounds: `config/browser.json`, `config/skelbiu.json`. Bounded retry/incident thresholds: `config/recovery.json`. The deployed watcher uses local Chromium/Playwright and manual imports. Brave remains unconfigured. The watcher has no Firecrawl integration. Access authorization is a private local record; do not publish it.
+Browser query/budget/pagination bounds: `config/browser.json`, `config/skelbiu.json`. Bounded retry/incident thresholds: `config/recovery.json`. The deployed watcher uses local Chromium/Playwright and manual imports. Brave remains unconfigured. The watcher has no Firecrawl integration. Access authorization is a private local record; do not publish it.
 
 After `.env` changes:
 
@@ -106,7 +101,6 @@ docker exec vinted-minipc-watcher python /app/monitor.py check
 GitHub Actions runs the unit suite and validates Compose on pushes to main and pull requests. The tests use fixtures and mocks for marketplace and Telegram calls. Run with strict-target defaults for the historical policy regressions; dedicated tests separately exercise the 20% negotiation setting:
 
 ```bash
-docker exec -e NEGOTIATION_MARGIN_PERCENT=0 vinted-minipc-watcher python -m unittest discover -s /tests -q
 ```
 
 A manual check reports a busy watcher if a scheduled or manual scan already holds the execution lock. Retry after that scan finishes.
@@ -164,89 +158,14 @@ Set `NOTIFY_MODE=deals_only` in the local `.env` and recreate the existing
 container to receive qualifying item/price/availability events without daily
 summaries or source incident/recovery messages. Source failures, recovery state
 and per-check reports remain recorded locally. The 30-minute search schedule,
-price/RAM policies and outbox delivery receipts are unchanged. Daily previews
+search policies and outbox delivery receipts are unchanged. Daily previews
 remain available on demand; status reports no scheduled daily summary in this mode.
 
 
-### Skyzone FPV goggles (16 December 2026)
+### Telegram menu
 
-The same watcher monitors mini PCs, Skyzone FPV goggles, and FPV whoops.
-Both Vinted.lt and Skelbiu.lt receive one `skyzone` search per existing 30-minute
-run, before CPU discovery. The CPU frequent searches and rotating terms remain,
-and the same browser session, source deadlines and detail limits are used.
-
-`config/skyzone.json` enables the category. `models: []` means all Skyzone models;
-`max_asking_eur: null` means **no goggles price ceiling**. Optional model ceilings
-can be set in `model_max_asking_eur`, using canonical names such as `SKY04X PRO`.
-An optional nonempty `models` list restricts exact canonical model names.
-The mini-PC 12 GB requirement, CPU prices and EUR175 hard limit never apply to
-goggles. A no-ceiling notification is a discovery alert, not a value assessment.
-Prices, current availability, condition and delivered costs remain evidence-based.
-
-Model aliases include SKY-numbered goggles (including SKY02, SKY03 and SKY04), Pro spellings and Skyzone-branded
-Cobra variants. A genuine Skyzone goggles title with an unidentified model remains
-unverified and can alert in all-models mode. Accessories-only offers, explicit
-broken/parts listings and unrelated brands are excluded by default. Conflicting
-model claims require manual review; the parser does not choose a more attractive
-model or invent included accessories. Bundles with accessories can qualify.
-
-Rows now include a JSON `product_type` (`mini_pc` or `fpv_goggles`), with
-`goggles_model` and brand fields for goggles. Existing rows without a category
-remain mini PCs. Marketplace IDs, history, price-change detection, deduplication
-and the persistent Telegram outbox remain shared. No new database/schema migration,
-scheduler or credentials are required.
-
-Goggles alerts use a SKYZONE FPV WATCHER heading, actual asking price, model,
-condition, evidence age, availability, delivery and verification gaps. They do not
-ask for RAM, CPU or PC idle-power evidence. Refreshed ads and repeated search terms
-do not generate duplicate new-item alerts. Card refreshes do not renew detail
-evidence or revive sold items. Daily and routine health notifications stay off
-when `NOTIFY_MODE=deals_only`; qualifying PC and goggles events still send.
-
-```bash
-docker exec vinted-minipc-watcher python /app/monitor.py goggles
-docker exec vinted-minipc-watcher python /app/monitor.py goggles --source skelbiu
-```
-
-The regular `matches` command lists both categories, with JSON category labels.
-Set `enabled` false to stop goggles searches and eligibility without changing the
-mini-PC configuration. Tests for goggles are synthetic and never send real alerts.
-
-
-### Compact Telegram results
-
-Each found-item alert uses four content lines: listing name, asking price,
-marketplace/event/availability, and direct link. A blank line separates items.
-This applies to both mini PCs and Skyzone goggles. Verbose specification, fee,
-evidence and source diagnostics remain in local reports, not the item message.
-Unknown availability is labelled; an asking price is not a delivered total.
-
-The private Telegram chat has a **Menu** button with `/matches`, `/pcs`,
-`/goggles`, `/status`, `/check`, and `/help`. Use `/check` to scan both marketplaces immediately without shifting the schedule. Listing commands show up to five recent
-matches in the four-line format, from the stored evidence. Only commands from
-the configured private chat receive replies. The menu does not trigger searches
-or change scheduled alerts. It requires a dedicated watcher bot with no webhook.
-
-Use the Telegram **Menu → Tracking** to list enabled categories and extra searches.
-`/add DJI RC-2` adds a title phrase on both marketplaces; `/remove DJI RC-2`
-stops tracking it without deleting history. Up to two extra phrases can run per
-check, within the existing time budgets. Phrase alerts are suggestions: inspect
-the title, price, condition and accessories yourself. Existing PC and Skyzone
-listings keep their category rules. Use `/settings pcs off` or
-`/settings skyzone off` to pause a category (use `on` to resume).
-`/settings skyzone_max 300` caps Skyzone asking prices in euros; use
-`/settings skyzone_max default` to fall back to the file policy.
-Changes persist in SQLite and take effect on the next check.
-
-### FPV whoops
-
-Vinted.lt and Skelbiu.lt search for Air65, Mobula6, and Mobula7 on each check.
-One additional model rotates each half-hour slot from Air75, Meteor65, Meteor75,
-Meteor85, Mobula8, Mobeetle6, Meteor65 Pro, and Meteor75 Pro. Air65 and the rotating term get one results
-page per source within the existing time budget. Model matching also accepts
-spaced titles and variants such as Meteor75 Pro. Standalone cases, frames, propellers, chargers and other parts are excluded,
-along with explicitly defective drones and Air75 keyboards. The filter recognizes
-common Lithuanian and Polish accessory terms. Drone bundles can still qualify.
-
-Use `/settings whoops off` to pause this watch and `/settings whoops on` to resume.
-The existing `/settings mobula` command controls the same watch.
+Use `/tracking` to see your saved watches, `/matches` to view recent results,
+and `/check` to scan immediately. Use `/help` for the available controls.
+Item alerts include the name, asking price, marketplace, availability and link.
+Settings are stored locally in SQLite. See [watch categories](WATCH-CATEGORIES.md)
+for product-specific matching and controls.

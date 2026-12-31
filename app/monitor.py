@@ -207,7 +207,7 @@ def normalize(c,r,source):
             classification='LIKELY_MATCH_UNVERIFIED' if tracking.mobula_candidate(title, description) else 'REJECTED',
             configuration_flags=[],
         )
-    elif (term := tracking.term_match(title)) and not __import__('browser_source').pc_candidate_hint(title):
+    elif (term := tracking.term_match(title, description)) and not __import__('browser_source').pc_candidate_hint(title):
         result.update(product_type=tracking.CUSTOM, watch_term=term, cpu=None, ram_gb=None,
                       classification='LIKELY_MATCH_UNVERIFIED', configuration_flags=[])
     result.update(product_assessment(result))
@@ -894,8 +894,10 @@ def main():
     c=db()
     if args.command=='status': print(json.dumps(status(c),indent=2))
     elif args.command in {'matches','goggles'}:
+        tracking.CURRENT.set(tracking.load(c))
         matches=[json.loads(r[0]) for r in c.execute('SELECT current_json FROM listings')]
         matches=[r for r in matches if (os.getenv('CHECK_SOURCE','all')=='all' or r['id'].startswith(os.environ['CHECK_SOURCE']+':')) and in_buyer_scope(r) and r['classification']!='REJECTED' and r['availability'] not in DEAD]
+        matches=[r for r in matches if r.get('product_type') != tracking.CUSTOM or tracking.enabled(r)]
         if args.command=='goggles': matches=[r for r in matches if is_goggles(r)]
         matches.sort(key=rank)
         print(json.dumps(matches,indent=2))

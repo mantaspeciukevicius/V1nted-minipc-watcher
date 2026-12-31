@@ -94,8 +94,13 @@ WATCH_ALIASES = {
     'vsx s520': r'(?:vsx ?|pioneer )s ?520(?! d\b)',
     'vsx s520d': r'(?:vsx ?|pioneer )s ?520 ?d',
     'tx l50': r'(?:tx ?|onkyo )l ?50',
-    'stokke tripp trapp': r'tripp ?trapp|stokke trip ?trapp?',
+    'tx sr393': r'(?:tx ?|onkyo )sr ?393',
+    'dsx 3': r'dsx ?3',
+    'stokke tripp trapp': r'tripp ?trapp|stokke (?:trip ?trapp?|tripp tarpp)',
 }
+BATTERY_TERM = '1s lipo'
+BATTERY_QUERIES = ('betafpv batteries', 'air65 parts', '1s 450mah', '1s 500mah', '1s 550mah', 'bt2.0 battery',
+                   '1s baterija', '1s akumuliatorius', '1s battery', '1s 300mah', '1s 530mah', '1s 480mah', '1s 580mah', 'a30 1s')
 WATCH_QUERY_VARIANTS = {
     'rapidfire': ('rapid fire',),
     'tbs fusion': ('fusion module', 'fusion vrx'),
@@ -109,13 +114,88 @@ WATCH_QUERY_VARIANTS = {
 def title_matches(term, title):
     normalized = words(term)
     pattern = WATCH_ALIASES.get(normalized, re.escape(normalized))
+    if normalized == BATTERY_TERM:
+        return battery_title(title)
     return bool(normalized and re.search(r'(?<!\w)(?:' + pattern + r')(?!\w)', words(title)))
 
 
-def term_match(title):
+BATTERY_WORDS = re.compile(
+    r'\b(?:li ?po|li ?hv|batter\w*|baterij\w*|akumuliator\w*|akumulator\w*|'
+    r'cnhl|tattu|gnb|lava|webleed\w*|betafpv|tiny whoop)\b')
+MINISTAR_TITLE = re.compile(r'(?:cnhl )?(?:mini ?star|minister)')
+BATTERY_BRAND = re.compile(r'\b(?:beta ?fpv|cnhl|tattu|gnb|webleed\w*)\b')
+WHOOP_PARTS = re.compile(r'\b(?:parts|części|dalys|spares)\b')
+BATTERY_FAULT = re.compile(r'\b(?:ne visos veikia|not all (?:work|working)|some (?:do not|don t) work|'
+                           r'puffed|swollen|nie wszystkie działają)\b')
+BATTERY_OTHER_ITEM = re.compile(
+    r'\b(?:[2-9] ?s(?:[1-9] ?p)?|chargers?|įkrovikl\w*|pakrovėj\w*|'
+    r'pigtails?|adapters?|dronas|drone|quadcopter)\b')
+SINGLE_CELL = re.compile(r'\b1 ?s(?:1 ?p)?\b')
+BATTERY_CAPACITY = re.compile(r'\b(\d+) ?mah\b')
+WATCH_CAPACITIES = {'300', '450', '480', '500', '530', '550', '580'}
+
+
+def battery_subject(title):
+    return words(re.split(r'\+|\b(?:with|su)\b', title, maxsplit=1, flags=re.I)[0])
+
+
+def battery_candidate(title):
+    subject = battery_subject(title)
+    if MINISTAR_TITLE.fullmatch(subject):
+        return True
+    if BATTERY_OTHER_ITEM.search(subject):
+        return False
+    if ((BATTERY_BRAND.search(subject) and BATTERY_WORDS.search(subject)
+         and re.search(r'\b(?:batter\w*|baterij\w*|bateri\w*|akumulator\w*|akumuliator\w*)\b', subject))
+            or (WHOOP_PARTS.search(subject)
+                and re.search(r'\b(?:aira? ?65|air ?75|mobula ?[67]|meteor ?(?:65|75))\b', subject))):
+        return True
+    capacity = BATTERY_CAPACITY.search(subject)
+    return bool(SINGLE_CELL.search(subject) and BATTERY_WORDS.search(subject)
+                and not BATTERY_OTHER_ITEM.search(subject)
+                and (not capacity or capacity[1] in WATCH_CAPACITIES))
+
+
+def battery_title(title, description=''):
+    if not battery_candidate(title) or BATTERY_FAULT.search(words(title + ' ' + description)):
+        return False
+    subject = battery_subject(title)
+    capacity = BATTERY_CAPACITY.search(subject)
+    if capacity and SINGLE_CELL.search(subject):
+        return capacity[1] in WATCH_CAPACITIES
+    # In a parts bundle, use one line/sentence of evidence for both specs.
+    for section in re.split(r'[\n;]|(?<=[.!?])\s+', description):
+        detail = words(section)
+        capacities = BATTERY_CAPACITY.findall(detail)
+        if (SINGLE_CELL.search(subject + ' ' + detail)
+                and WATCH_CAPACITIES.intersection(capacities)
+                and not re.search(r'\b[2-9] ?s(?:[1-9] ?p)?\b', detail)):
+            return True
+    return False
+
+
+def term_match(title, description=""):
     # The D model must win when a seller writes its suffix as a separate word.
     terms = sorted(current()['terms'], key=lambda term: words(term) != 'vsx s520d')
-    return next((term for term in terms if title_matches(term, title)), None)
+    return next((term for term in terms if (battery_title(title, description) if words(term) == BATTERY_TERM
+                     else title_matches(term, title) and watch_item(words(term), title))), None)
+
+
+def watch_item(term, title):
+    normalized = words(title)
+    # Keep accessories included with the item from disqualifying the bundle.
+    subject = words(re.split(r'\+|\b(?:with|su|z)\b', title, maxsplit=1, flags=re.I)[0])
+    if term == 'rapidfire':
+        return bool(re.search(r'\b(?:immersion ?rc|fpv|analog\w*|vrx|module|modul\w*)\b', normalized)
+                    and not re.search(r'\b(?:corsair|shimano|parkside|screwdriver|keyboard|klaviat\w*|'
+                                      r'klawiatur\w*|megztin\w*|jeans|spodnie)\b', subject))
+    if term == 'stokke tripp trapp':
+        return not re.search(
+            r'\b(?:car ?seats?|automobilin\w*|auto kėdut\w*|autokėdut\w*|'
+            r'fotelik samochodowy|autositz|isofix|gultuk\w*|newborn set|infant (?:lounger|bouncer)|tipo|style|replica)\b', subject)
+    if term in {'vsx s520', 'vsx s520d', 'tx l50', 'dsx 3', 'tx sr393'}:
+        return not re.search(r'\b(?:remote|pult\w*|pilot|manual|instrukcij\w*)\b', subject)
+    return True
 
 
 def enabled(record):
@@ -125,7 +205,7 @@ def enabled(record):
         return current().get('mobula', True) and (
             not title or mobula_candidate(title, record.get('description') or '')
         )
-    if kind==CUSTOM:return bool(term_match(record.get('title','')))
+    if kind==CUSTOM:return bool(term_match(record.get('title',''), record.get('description') or ''))
     return current()['skyzone'] if kind=='fpv_goggles' else current()['pcs']
 
 def queries(base, skyzone=()):
@@ -137,6 +217,10 @@ def queries(base, skyzone=()):
         rotation = int(time.time() // 1800) % len(WHOOP_ROTATING)
         terms.extend((WHOOP_FREQUENT[2], WHOOP_ROTATING[rotation]))
     variants = [alias for term in cfg['terms'] for alias in WATCH_QUERY_VARIANTS.get(words(term), ())]
+    if BATTERY_TERM in cfg['terms']:
+        battery_rotation = int(time.time() // 1800) % len(BATTERY_QUERIES)
+        terms.remove(BATTERY_TERM)
+        terms[0:0] = [BATTERY_TERM, BATTERY_QUERIES[battery_rotation]]
     if variants:
         rotation = int(time.time() // 1800) % len(variants)
         terms.insert(int(bool(skyzone and cfg['skyzone'])) + len(cfg['terms']), variants[rotation])

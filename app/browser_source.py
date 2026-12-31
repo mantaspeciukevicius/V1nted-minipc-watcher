@@ -105,6 +105,7 @@ def candidate_hint(title):
     if tracking.mobula_model(title):
         return tracking.current().get('mobula', True) and tracking.mobula_candidate(title)
     if tracking.term_match(title):return True
+    if tracking.BATTERY_TERM in tracking.current()['terms'] and tracking.battery_candidate(title):return True
     if not tracking.current()['pcs']:return False
     return pc_candidate_hint(title)
 
